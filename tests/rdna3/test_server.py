@@ -22,7 +22,12 @@ class TestServer(unittest.TestCase):
             (profile.parent / "first.gguf").touch()
             profile.write_text(json.dumps(dict(args=args)))
             self.assertEqual(model_config(profile, sys.executable, "example")["model_name"], "example")
-            for bad in (dict(args=args, env={"LD_PRELOAD": "bad"}), dict(args=args+["--batch", "2"]),
+            for more in (["--slots", "4"], ["--slots", "4", "--batch-mtp"]):   # batch slots: the ids ride on each line
+                profile.write_text(json.dumps(dict(args=args + more)))
+                self.assertEqual(model_config(profile, sys.executable, "example")["model_name"], "example")
+            for bad in (dict(args=args, env={"LD_PRELOAD": "bad"}), dict(args=args + ["--batch", "9"]),
+                        dict(args=args + ["--slots", "4", "--batch", "2"]), dict(args=args + ["--slots", "x"]),
+                        dict(args=args + ["--batch-mtp"]), dict(args=args + ["--serve"]),
                         dict(args=args[:-1]), dict(args=args, exe="other"), dict(args=args+["--native", "other"])):
                 profile.write_text(json.dumps(bad))
                 with self.assertRaises(ValueError):

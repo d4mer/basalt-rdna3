@@ -1,0 +1,154 @@
+--- a/src/qwen35/q36_engine.cu
++++ b/src/qwen35/q36_engine.cu
+@@ -236,6 +236,21 @@
+     sh[i] *= sigm(gate[i / n]);
+ }
+ 
++/// 8-bit KV storage: one signed byte a value and one FP16 scale per kKvGroup values of one head, K and V apart
++/// (upstream's shape, `strata/kernels/kv_q8.hpp`, measured on this model family there). Storage only: every
++/// attention kernel dequantizes and still accumulates in FP32, so what changes is the cache's size, not the math it
++/// does. A cell of a layer at HD = 256 and two KV heads: 1,024 B of codes and 32 B of scales where FP32 held 8,192.
++constexpr int kKvGroup = 64;
++
++__device__ __forceinline__ float kv_scale_of(float amax) {
++    const float s = amax / 127.f;
++    return s > 1e-10f ? s : 1.f;      // a group of zeros: scale 1, codes 0, reads back 0
++}
++__device__ __forceinline__ int8_t kv_code(float v, float scale) {
++    const float x = v / scale;
++    return (int8_t) rintf(x < -127.f ? -127.f : x > 127.f ? 127.f : x);
++}
++
+ /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
+ /// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  Every field null: one session, the rows are its
+ /// consecutive cells *pos0 + t (the prompt, a verify window, a decode step).
+@@ -243,8 +258,10 @@
+     const int32_t* cell = nullptr;   // device [T]
+     const int32_t* slot = nullptr;   // device [T]
+     const int32_t* delta = nullptr;  // device [T]
+-    float* const* kc = nullptr;      // device [n_sessions]: this layer's K / V base of each session
+-    float* const* vc = nullptr;
++    int8_t* const* kq = nullptr;     // device [n_sessions]: this layer's K / V codes of each session, [kvh][cell][dim]
++    int8_t* const* vq = nullptr;
++    __half* const* ks = nullptr;     // ... and their scales, [kvh][cell][HD / kKvGroup]
++    __half* const* vs = nullptr;
+ };
+ 
+ /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
+@@ -254,17 +271,21 @@
+ /// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
+ /// grid (H + HKV, T), block 256 (HD <= 256).
+ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+-                            float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
++                            float* q, float* gate, int8_t* kq, int8_t* vq, __half* ks, __half* vs,
++                            int H, int HKV, int HD, int n_rot,
+                             const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
+                             const int32_t* mtab, RowSel rs) {
+     __shared__ float sh[kThreads];
+     __shared__ float buf[256];
++    __shared__ float amx[2][kThreads / 32];   // a warp's largest |K| and |V|, for the group scales
+     const int head = blockIdx.x, t = blockIdx.y;
+     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
+     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+-    if (rs.kc) {
+-        kc = rs.kc[rs.slot[t]];
+-        vc = rs.vc[rs.slot[t]];
++    if (rs.kq) {
++        kq = rs.kq[rs.slot[t]];
++        vq = rs.vq[rs.slot[t]];
++        ks = rs.ks[rs.slot[t]];
++        vs = rs.vs[rs.slot[t]];
+     }
+     const bool isq = head < H;
+     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+@@ -289,25 +310,51 @@
+         q[((size_t) t * H + head) * HD + i] = v;
+         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+     } else {
++        // K and V into the cache as int8 codes. A scale covers kKvGroup consecutive dims, so a group is two warps:
++        // each warp takes the largest magnitude of its own half, the pair exchange them in shared, both encode with
++        // the group's scale. (HD == 256 == kThreads here, so every thread of the block is in the reduction.)
+         const int kh = head - H;
+-        kc[((size_t) kh * ctx + pos) * HD + i] = v;
+-        vc[((size_t) kh * ctx + pos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
++        const float vv = vx[((size_t) t * HKV + kh) * HD + i];
++        float mk = fabsf(v), mv = fabsf(vv);
++        for (int off = 16; off; off >>= 1) {
++            mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, off));
++            mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off));
++        }
++        if ((i & 31) == 0) {
++            amx[0][i >> 5] = mk;
++            amx[1][i >> 5] = mv;
++        }
++        __syncthreads();
++        const int g = i >> 6, w = i >> 5;
++        const float sk = kv_scale_of(fmaxf(amx[0][2 * g], amx[0][2 * g + 1])),
++                    sv = kv_scale_of(fmaxf(amx[1][2 * g], amx[1][2 * g + 1]));
++        const size_t cell = (size_t) kh * ctx + pos;
++        if ((i & (kKvGroup - 1)) == 0) {                       // one scale a group, written once
++            ks[cell * (HD / kKvGroup) + g] = __float2half(sk);
++            vs[cell * (HD / kKvGroup) + g] = __float2half(sv);
++        }
++        kq[cell * HD + i] = kv_code(v, sk);
++        vq[cell * HD + i] = kv_code(vv, sv);
++        (void) w;
+     }
+ }
+ 
+ /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
+ /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
+ /// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
+-__global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
++__global__ void k_attn_part(const float* q, const int8_t* kq, const int8_t* vq, const __half* ks, const __half* vs,
++                            const int32_t* pos0, int t0, int H,
+                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+-    constexpr int HD = 256;
++    constexpr int HD = 256, NG = HD / kKvGroup;
+     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
+     const int c = blockIdx.x, row = blockIdx.y;
+     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+-    if (rs.kc) {
+-        kc = rs.kc[rs.slot[t]];
+-        vc = rs.vc[rs.slot[t]];
++    if (rs.kq) {
++        kq = rs.kq[rs.slot[t]];
++        vq = rs.vq[rs.slot[t]];
++        ks = rs.ks[rs.slot[t]];
++        vs = rs.vs[rs.slot[t]];
+     }
+     const int p0 = c * kChunkCells;
+     if (p0 >= npos) return;
+@@ -317,9 +364,19 @@
+     const int p = p0 + j;
+     float s = -INFINITY;
+     if (p < npos) {
+-        const float* kp = kc + ((size_t) kvh * ctx + p) * HD;
+-        float a = 0.f;
+-        for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
++        const int8_t* kp = kq + ((size_t) kvh * ctx + p) * HD;
++        const __half* sp = ks + ((size_t) kvh * ctx + p) * NG;
++        const float g0 = __half2float(sp[0]), g1 = __half2float(sp[1]), g2 = __half2float(sp[2]),
++                    g3 = __half2float(sp[3]);
++        float a = 0.f;   // four codes a word: one load, and the group's scale multiplies their partial sum
++        for (int i = 0; i < HD; i += 4) {
++            int32_t b;
++            std::memcpy(&b, kp + i, 4);
++            const int w = i >> 2;
++            const float g = w < 16 ? g0 : w < 32 ? g1 : w < 48 ? g2 : g3;
++            a += g * (qs[i] * (float) (int8_t) (b & 0xff) + qs[i + 1] * (float) (int8_t) ((b >> 8) & 0xff) +
++                      qs[i + 2] * (float) (int8_t) ((b >> 16) & 0xff) + qs[i + 3] * (float) (int8_t) ((b >> 24) & 0xff));
++        }
+         s = a * scale;
+     }
+     const float m = block_max(s, sh);
+@@ -328,7 +385,7 @@
+     const float l = block_sum(e, sh);
+     const int n = min(kChunkCells, npos - p0);
+     float acc = 0.f;
+-    const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
++    const float* vp = vq + ((size_t) kvh * ctx + p0) * HD + j;
+     for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
+     const size_t o = (size_t) row * n_chunk + c;
+     pacc[o * HD + j] = acc;

@@ -260,7 +260,12 @@ class EngineSlots:
 
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
-        The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
+        The engine answers at once, whatever it is doing. Returns (handle, tokens). An engine without held prompts
+        (`prompt_handles = False`) takes them on every run instead, and matches its slots' state itself."""
+        if not getattr(self, "prompt_handles", True):
+            if isinstance(ids, PromptText):
+                raise EngineError("this engine takes token ids, not a prompt to tokenize")
+            return None, len(ids)
         if isinstance(ids, PromptText):
             body = ids.text
             payload = f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}"

@@ -22,6 +22,7 @@ from serve.security import (host_allowed, host_names_for, key_matches, origin_al
                             remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
+from serve.replay import ChatReplay
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import QUEUE_BEAT_S, Service
@@ -135,6 +136,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     takes `web_port` (the page's, whose origin it lets in), the web one `api_script` (api_origin_script)."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
+
+    replay = ChatReplay()
 
     class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -568,11 +571,17 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 finally:
                     self._end_request()
                 return
+            self._post_body(path, own_what)
+
+        def _post_body(self, path, own_what, req=None):
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
-                req = json.loads(self._body(body_limit) or b"{}")
-                if not isinstance(req, dict):
-                    raise ValueError("send a JSON object")
+                if req is None:
+                    body_limit = CONTROL_BODY_MAX if own_what is not None else None
+                    req = json.loads(self._body(body_limit) or b"{}")
+                    if not isinstance(req, dict):
+                        raise ValueError("send a JSON object")
+                    if path == "/v1/chat/completions" and "basalt_replay" in req:
+                        return replay.handle(self, req, req.pop("basalt_replay"))
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')

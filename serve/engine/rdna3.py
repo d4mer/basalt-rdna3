@@ -9,6 +9,7 @@ from serve.engine.process import ProcessEngine
 
 class HipEngine(ProcessEngine):
     console_stats = False
+    prompt_handles = False        # the HIP runtime takes the ids on each GEN/BGEN line and matches its own slots
 
     def _parse_done(self, line):
         # The HIP runtime has no windows column. Chain counters and key=value
@@ -24,8 +25,19 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     args = obj.get("args")
     if not isinstance(args, list) or not all(isinstance(s, str) and s and "\0" not in s for s in args):
         raise ValueError("args must be an array of nonempty strings")
-    if any(w in args for w in ("--serve", "--batch", "--no-ple", "--vision")):
-        raise ValueError("expected native single-slot engine options")
+    if any(w in args for w in ("--serve", "--no-ple", "--vision")):
+        raise ValueError("expected native engine options, not the server's own")
+    if "--batch" in args and "--slots" in args:
+        raise ValueError("--slots and --batch are the same flag here, name it once")
+    slots = 1
+    for flag in ("--slots", "--batch"):
+        if flag in args:
+            at = args.index(flag)
+            if args.count(flag) != 1 or at + 1 == len(args) or not args[at + 1].isdigit() or not 1 <= int(args[at + 1]) <= 8:
+                raise ValueError(f"{flag} is one count of 1..8 (the engine's batch slots)")
+            slots = int(args[at + 1])
+    if "--batch-mtp" in args and slots < 2:
+        raise ValueError("--batch-mtp asks for --slots 2 or more")
     views = None
     if "weights" in obj:
         from serve.engine.hip_pack import Views, ASSETS

@@ -48,6 +48,7 @@ pms = "--pms" in args                 # a run that extends an earlier prompt re-
 seen = []                             # prompts (as id lists) of earlier runs
 keep = "--reuse" in args              # a conversation cache: a prompt reuses the longest start some earlier stream had
 share_head = "--share-head" in args   # PMATCH reports the head a conversation shares with a prompt it does not continue
+inline = "--inline" in args           # an engine without held prompts: PROMPT/PROMPTI are refused, the ids ride on each line
 held = []                             # streams (prompt + tokens read so far) of earlier requests
 def lcp(a, b):
     k = 0
@@ -84,17 +85,20 @@ def reader():
         if l == "STOP":
             stop.set()
             continue
-        if l.startswith("PROMPT "):                # PROMPT <nbytes> [plain=..] and the text after the line: held at once
-            hold(tok(rd.read(int(l.split()[1])).decode()))
-            continue
-        if l.startswith("PROMPTI"):
-            w = l.split()
-            hold([int(x) for x in w[-1].split(",")] if len(w) > 1 and w[-1] != "img" else [])
+        if l.startswith("PROMPT ") or l.startswith("PROMPTI"):   # PROMPT <nbytes> [plain=..] and the text after the line
+            if inline:                                            # (an engine without held prompts refuses the request)
+                print("ERR this engine holds no prompts", flush=True)
+                continue
+            if l.startswith("PROMPTI"):
+                w = l.split()
+                hold([int(x) for x in w[-1].split(",")] if len(w) > 1 and w[-1] != "img" else [])
+            else:
+                hold(tok(rd.read(int(l.split()[1])).decode()))
             continue
         lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
+print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 and not inline else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
@@ -379,7 +383,7 @@ class ParallelCase(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, inline=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -401,6 +405,7 @@ class ParallelCase(unittest.TestCase):
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
+        extra += ["--inline"] if inline else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)

@@ -188,3 +188,48 @@ Initial check (HIP 7.15.26333, two RX 7900 XTX): both passed, each with
 max absolute error 5.95443e-07 and max relative error 2.32129e-07
 (nonzero references). No CUDA parity, end-to-end quality, scaling or speed
 claim for this standalone operation.
+
+## Concurrency: engine batch slots, and the inline prompt dialect
+
+`serve/engine/rdna3.py` accepts `--slots N` / `--batch N` (1..8) and `--batch-mtp`, and rejects `--serve` and
+passing both flags at once. It sets no `--max-running`: that option does not exist in the pinned runtime.
+
+The pinned runtime has no held-prompt protocol (`PROMPT` / `PROMPTI` / `PFREE` / `PMATCH` are absent), so the fork's
+batch client speaks an **inline dialect**: `ProcessEngine.prompt_handles = True` normally, `HipEngine.prompt_handles
+= False`. With it off, `_hold_prompt` returns `(None, len(ids))`, `process_batch.ref()` sends the token ids on every
+`BGEN`/`BGENI`, `attach()` skips `_meet` and seeds `meet, epoch = [0] * batch, list(slot_epoch)`, and `PFREE` is
+suppressed. The runtime side of that dialect is `BGEN/BGENI <slot>`, `BSTOP`, `BYIELD`, `BADM`, `BT`, `BDONE` and
+`INFO batch_slots=%d slot_cache=1`.
+
+Status: unit-tested against a mock engine only (`tests/rdna3/test_batch_inline.py`, and the
+`serve/tests/test_parallel.py` harness gained `--inline`, which makes the fake engine refuse `PROMPT`/`PROMPTI`).
+**`--slots N` has never been run on hardware**, and the per-slot VRAM figures below are computed from the runtime's
+`alloc_session`, not measured.
+
+Cost of one conversation slot at `context_length = 262144`, from `alloc_session` / `copy_session`: 2 KV heads x 256
+dims x K and V x 4 bytes = 4096 B per token per layer, x 13 attention layers (12 at `full_attention_interval = 4`
+of 48, plus the MTP block) = 13.0 GiB, about 6.5 GiB per card on a tensor-parallel pair. Four slots at full context
+would need roughly 28 GiB a card. Four slots at 65536 is about what one slot costs today.
+
+## int8 KV cache: work in progress, does not compile
+
+`--kv int8` and `--kv-resident` on the command line are parsed for a different engine
+(`src/program/generate.cpp:3022-3023`); this engine allocates FP32 `kc`/`vc` unconditionally, so that flag is a
+no-op here. Half of an int8 KV cache port exists as [`rdna3/int8-kv-wip.patch`](../rdna3/int8-kv-wip.patch),
+against `src/qwen35/q36_engine.cu` at the pinned commit (upstream's shape: one signed byte per value, one FP16
+scale per 64 values per head, K and V apart; storage only, dequantized on read, FP32 accumulation kept).
+
+Applied as-is it **does not build**: the session members, `alloc_session`, `select` / `load_cur`, the VRAM estimate,
+the batch pointer tables, the three attention launch sites, `k_kv_f16` and `copy_session` still expect FP32. It has
+never been compiled or run, and int8 KV quality on this checkpoint is unmeasured. Do not deploy it without a
+`--diag-gpu-ref` KLD / top-1 comparison and long-context needle tests first; `copy_session` is the conversation-cache
+reuse path, where a wrong pitch corrupts a reused conversation rather than a fresh one.
+
+## Web chat: recovering a stream that dropped
+
+The web UI used to treat a lost connection as its own cancel, so a network blip in a long answer discarded the
+tokens already generated. `serve/replay.py` buffers a reply's frames per stream and lets the browser resume from the
+last frame it saw (an out-of-range cursor now returns 410 rather than silently restarting); the client opts in with
+the `basalt_replay` control field, so plain API clients still see a disconnect cancel the generation, and Stop in
+the web UI sends an explicit `cancel`. Tested with `node tests/rdna3/replay.cjs` (torn frame, network failure,
+reload, expiry, explicit stop). Not yet exercised against a live dropped stream over LAN or Tailscale.

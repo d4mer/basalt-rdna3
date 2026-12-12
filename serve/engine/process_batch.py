@@ -35,7 +35,7 @@ class EngineBatch:
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session)
         finally:
-            if held["gen"] == self.gen and self.alive():
+            if held["handle"] is not None and held["gen"] == self.gen and self.alive():
                 try:
                     self._send(f"PFREE {held['handle']}")       # the engine drops the held prompt
                 except EngineDied:
@@ -57,7 +57,9 @@ class EngineBatch:
                 handle, _ = self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
                 meet, epoch = [], []
-            if match and (not meet or epoch != self.slot_epoch):
+            if handle is None:      # this engine matches its slots itself: no PMATCH, so no slot claims a prefix
+                meet, epoch = [0] * self.batch, list(self.slot_epoch)
+            elif match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
                 meet = self._meet(handle, self.gen)
                 epoch = snap
@@ -72,6 +74,8 @@ class EngineBatch:
             return n + len(extra)
 
         def ref() -> str:           # where a GEN line has its ids
+            if handle is None:      # no held prompt on this engine: the ids travel with every run, and the engine's
+                return ",".join(str(int(t)) for t in list(ids) + extra)   # own matching keeps the read cheap
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
@@ -317,7 +321,7 @@ class EngineBatch:
                                     yield None
                             if cancel.is_set():
                                 return
-                            if held["gen"] == self.gen:
+                            if held["gen"] == self.gen and handle is not None:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
                                 # one out while it waited: it is held again before the request asks again
                                 self._send(f"PFREE {handle}")

@@ -118,6 +118,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
+    prompt_handles = True                # `PROMPTI <ids>` holds a prompt once and a run names it `#handle`; an engine
+                                         # without it takes the ids on every GEN/BGEN line and matches what its slots
+                                         # already hold on its own (the HIP runtime's `match_len`)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
 

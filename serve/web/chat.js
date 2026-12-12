@@ -59,6 +59,75 @@ function chatFrames(onData) {
     }
   };
 }
+// A cursor advances only after a whole data event. Discard a torn frame and
+// its UTF-8 decoder on each disconnect. Never POST the prompt a second time.
+async function chatStream(url, headers, body, signal, state, receive, changed, reconnecting) {
+  let start = !state?.resume, done = false, since = 0, delay = 250;
+  const post = (payload, options) => fetch(url, { method: "POST", headers, body: JSON.stringify(payload), ...options });
+  const stop = () => {
+    if (state) post({ basalt_replay: { id: state.id, action: "cancel" } }, { keepalive: true }).catch(() => {});
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    while (!done) {
+      signal.throwIfAborted();
+      const attempt = new AbortController(), abort = () => attempt.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      let timer, retry = false;
+      const arm = () => { clearTimeout(timer); if (state) timer = setTimeout(abort, 30000); };
+      try {
+        const payload = start ? { ...body } : {};
+        if (state) payload.basalt_replay = { id: state.id, action: start ? "start" : "resume", cursor: state.cursor };
+        start = false;
+        arm();
+        let r;
+        try { r = await post(payload, { signal: attempt.signal }); }
+        catch (e) { retry = true; throw e; }
+        if (!r.ok || !r.body) {
+          const msg = await r.json().then(j => (j.error || {}).message, () => null);
+          throw new Error(msg || `HTTP ${r.status}`);
+        }
+        const reader = r.body.getReader(), dec = new TextDecoder();
+        const feed = chatFrames(d => {
+          if (!d) { done = true; return; }
+          if (d.error) throw new Error(d.error.message || "Chat stream failed");
+          receive(d);
+          if (state) { state.cursor++; changed(); }
+        });
+        while (!done) {
+          arm();
+          let part;
+          try { part = await reader.read(); }
+          catch (e) { retry = true; throw e; }
+          if (part.done) { retry = true; throw new Error("Chat stream ended early"); }
+          if (since) { reconnecting(false); since = 0; delay = 250; }
+          feed(dec.decode(part.value, { stream: true }));
+        }
+      } catch (e) {
+        signal.throwIfAborted();
+        if (!state || !retry) throw e;
+        if (!since) { since = Date.now(); reconnecting(true); }
+        if (Date.now() - since >= 115000) throw new Error("Could not reconnect to chat");
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        attempt.abort();
+      }
+      if (!done) {
+        await new Promise(resolve => {
+          const wake = () => { clearTimeout(wait); signal.removeEventListener("abort", wake); resolve(); };
+          const wait = setTimeout(wake, delay);
+          signal.addEventListener("abort", wake, { once: true });
+        });
+        delay = Math.min(3000, delay * 2);
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    reconnecting(false);
+  }
+}
+
 /* ---- Salty: a short system prompt and three read-only tools the model calls. live_state is built here from the console's
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
@@ -300,7 +369,7 @@ const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
 const chatClip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}...` : s; };
 const chatTokens = text => Math.ceil(String(text || "").length / 4);
-if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
+if (typeof module !== "undefined") module.exports = { chatStream, chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
   chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
 
 const BTChat = typeof document === "undefined" ? null : (function () {
@@ -625,15 +694,14 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const t0 = performance.now(), acc = [];
     let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
     try {
-      const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal,
-        headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) });
-      if (!r.ok || !r.body) {
-        const msg = await r.json().then(j => (j.error || {}).message, () => null);
-        throw new Error(msg || `HTTP ${r.status}`);
-      }
-      const reader = r.body.getReader(), dec = new TextDecoder();
-      const feed = chatFrames(d => {
-        if (!d) return;
+      const state = m.replay ? { ...m.replay, resume: true } : typeof crypto !== "undefined" && crypto.getRandomValues
+        ? { id: Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join(""),
+            cursor: 0, model: sending } : null;
+      // Salty can reconnect in this tab, but never silently rerun tools on reload.
+      if (state && !streamingSalty) { m.replay = state; save(); }
+      let saved = t0;
+      const url = (typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions";
+      await chatStream(url, { "Content-Type": "application/json", ...auth() }, body, signal, state, d => {
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
@@ -648,13 +716,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         if (rc) m.reasoning += rc;
         if (dl.content) m.content += dl.content;
         draw();
+      }, () => {
+        if (m.replay && performance.now() - saved > 1000) { saved = performance.now(); save(); }
+      }, waiting => {
+        if (waiting) { save(); m.error = "Reconnecting…"; }
+        else if (m.error === "Reconnecting…") delete m.error;
+        draw();
       });
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        feed(dec.decode(value, { stream: true }));
-      }
     } finally {
+      delete m.replay;
       const n = usage && usage.completion_tokens != null ? usage.completion_tokens : chunks;
       const s = {};
       if (n) s.tokens = n;
@@ -684,6 +754,20 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       capText: t("chat.toolsCap"), failText: e => t("chat.failed", { error: e.message }) });
     streaming = false; streamingSalty = false; ctl = null;
     save(); chrome(); draw();
+  }
+
+  async function restore(m) {
+    sending = m.replay.model;
+    streaming = true; ctl = new AbortController();
+    delete m.error; delete m.stopped;
+    chrome(); draw();
+    try { await streamOnce(m, [], ctl.signal); }
+    catch (e) {
+      if (e.name === "AbortError") m.stopped = true;
+      else m.error = t("chat.failed", { error: e.message });
+    } finally {
+      streaming = false; ctl = null; save(); chrome(); draw();
+    }
   }
 
   function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
@@ -745,6 +829,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
     resize();
     probeDocs();
+    const last = S.msgs[S.msgs.length - 1];
+    if (last?.role === "assistant" && last.replay) restore(last);
   }
   // a language switch: the drawer's words (data-i18n) were re-applied by BTI18N; the controls and the turns redraw from the state
   // held here, so the draft, the messages, the scroll and a reply still streaming stay as they are
