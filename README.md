@@ -1,4 +1,4 @@
-> **Experimental RDNA3 fork** — [HIP build, tests and scope](docs/rdna3.md). Qwen Flash-Next text inference on dual gfx1100 via a hybrid HIP runtime. The upstream instructions below are for NVIDIA.
+> **Experimental RDNA3 fork** — [HIP build, tests and scope](docs/rdna3.md). Qwen Flash-Next text and image inference on dual gfx1100 via a hybrid HIP runtime. The upstream instructions below are for NVIDIA.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 

@@ -57,7 +57,7 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 }
 
 const char* const kUsage =
-    "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
+    "usage: basalt-vision (--model <model.basalt> | --mmproj <file.gguf>) [--gpu] [--threads N] [--max-tokens N]\n"
     "  reads the projector in place from the model file's vision/mmproj section;\n"
     "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
@@ -66,7 +66,7 @@ const char* const kUsage =
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model;
+    std::string model, projector;
     bool gpu = false;
     int threads = 0, max_tokens = 0;
     for (int i = 1; i < argc; ++i) {
@@ -80,12 +80,13 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a == "--model") model = next();
+        else if (a == "--mmproj") projector = next();
         else if (a == "--gpu") gpu = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (model.empty()) {
+    if (model.empty() == projector.empty()) {
         std::fprintf(stderr, "%s", kUsage);
         return 2;
     }
@@ -103,13 +104,14 @@ int main(int argc, char** argv) {
     std::string err;
     Mmproj mp;
     basalt::core::ModelFile file;
-    if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+    if (projector.empty() && (!file.open(model, err) || file.range("vision/mmproj").empty())) {
         if (err.empty()) err = model + " has no vision/mmproj section";
         std::printf("ERR cannot load the vision encoder: %s\n", err.c_str());
         std::fflush(stdout);
         return 1;
     }
-    if (!mp.open(file.range("vision/mmproj"), err)) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
+    auto range = projector.empty() ? file.range("vision/mmproj") : basalt::core::FileRange(projector);
+    if (!mp.open(range, err)) { std::printf("ERR cannot load the vision encoder %s: %s\n", range.path.c_str(), err.c_str()); std::fflush(stdout); return 1; }
     Geometry geo;
     if (max_tokens > 0) geo.max_tokens = std::max(max_tokens, geo.min_tokens);
     if (threads <= 0) threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);

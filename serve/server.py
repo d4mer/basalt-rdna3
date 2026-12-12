@@ -224,11 +224,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     `plan` (plan_of) is the engine's answer. ModelError for what keeps the model from starting."""
     if a.rdna3:
         from serve.engine.rdna3 import model_config
-        if (a.mock_engine or file_engine or cli_engine or a.vision != "off" or a.model_cache_mib
+        if (a.mock_engine or file_engine or cli_engine or a.vision not in ("cpu", "off") or a.model_cache_mib
                 or a.idle_sleep or a.gpu_mode or a.gpu_share or a.gpu):
-            raise ModelError("RDNA3: use text-only profiles, set engine flags in args and cards via ROCR_VISIBLE_DEVICES")
+            raise ModelError("RDNA3: use --vision cpu or off, set engine flags in args and cards via ROCR_VISIBLE_DEVICES")
         try:
-            return model_config(a.model, a.engine_bin, a.alias)
+            return model_config(a.model, a.engine_bin, a.alias, a.vision, a.vision_exe)
         except (ValueError, OSError) as exc:
             raise ModelError(f"{a.model}: {exc}") from None
     cfg = {}                                            # what the model file implies
@@ -431,6 +431,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             env.update(cfg["hip_env"])
         engine = engine_type(cfg["engine_bin"], margs + gwords + gwarn_words, cwd=cfg.get("cwd"),
                              log=cfg.get("log"), env=env, lazy=True)
+        if a.rdna3:
+            engine.hip_views = cfg["hip_views"]  # retained through lazy loads and model swaps
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)

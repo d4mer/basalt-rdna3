@@ -39,9 +39,9 @@ pinned llama.cpp; to reuse that source tree add
 
 ## Serve
 
-Requires a prepared Flash-Next native GGUF compatibility pack with tokenizer,
-original matching GGUF shards and any configured draft assets. Not a reader
-for .basalt weights. Start from a trusted, known-working two-card Strata-rdna3
+For an unpacked profile, use a prepared Flash-Next compatibility pack with
+tokenizer, original matching GGUF shards and any configured draft assets.
+Start from a trusted, known-working two-card Strata-rdna3
 run configuration for these files (absolute paths, split specified separately):
 
 ```sh
@@ -58,8 +58,73 @@ your own profiles. args is a string array including --pack, --native,
 --max-context, --tensor-parallel 2 and --layer-split 24. Paths are relative
 to the profile. Do not include --serve or --batch. env accepts STRATA_*
 and GPU_MAX_HW_QUEUES string values. Set GPU visibility in the parent.
-One active generation; requests queue. Text only; no vision, strict grammar,
-NVML metrics, Windows, GLM or independent model-switching claim.
+One active generation; requests queue. No strict grammar, NVML metrics,
+Windows or GLM support in this backend.
+
+## CPU vision and a single-file model
+
+Build the standalone Basalt encoder without CUDA:
+
+```sh
+cmake -S tools/vision -B build-vision -DBASALT_VISION_CPU_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision --target basalt-vision -j4
+```
+
+For raw images, add a top-level `"projector": "mmproj-BF16.gguf"` to
+qwen.json and pass `--vision cpu --vision-exe "$PWD/build-vision/basalt-vision"`
+to the server. Use the projector matching the model. Text generation still
+uses both GPUs. The CPU encoder is a separate process.
+
+To package the profile (including its optional projector), put all inputs
+and the destination on the same Linux reflink filesystem. Tested on Btrfs.
+The writer reads each input to hash it; it does not overwrite existing files.
+
+```sh
+.venv/bin/python -m serve.engine.hip_pack qwen.json qwen.basalt
+.venv/bin/python - <<'END'
+import json
+from pathlib import Path
+cfg = json.loads(Path("qwen.json").read_text())
+cfg.pop("projector", None)
+cfg["weights"] = "qwen.basalt"
+args = cfg["args"]
+for key in ("--pack", "--native", "--expert-profile", "--mtp", "--mtp-draft-vocab"):
+    if key in args:
+        i = args.index(key)
+        del args[i:i+2]
+Path("packed.json").write_text(json.dumps(cfg, indent=2))
+END
+```
+
+Use `--model packed.json` instead of `--model qwen.json`. This is a Basalt v2
+container with layout `qwen4exp-hip-gguf-v1`, not a CUDA export. The reader
+needs a writable parent directory to create temporary, private, reflinked
+file views. Only load trusted packs: metadata hashes and bounds are checked
+at startup, not the contents of every large section.
+
+The experimental reader for upstream Qwen v2 packs with v5 interleaved
+experts reconstructs a GGUF directory. A sparse fixture from Q4_K_M
+metadata passed directory parsing (1,080 tensors); inference with those
+weights has not been verified. The runtime can select a separate PLE table
+with `--ple-gguf`; only use a byte-identical table from the same model.
+This flag alone does not shrink an existing pack.
+
+## Switching profiles
+
+Replace `--model ... --alias ...` with `--config router.json` and use the same
+engine binary. For example, from the directory containing these profiles:
+
+```json
+{"models":[
+  {"model":"packed.json","alias":"qwen3.8-flash-next","vision":"cpu","vision-exe":"/absolute/path/to/basalt-vision"},
+  {"model":"qwen.json","alias":"qwen-flash-q4"}
+]}
+```
+
+Tested packed vision → raw text → packed vision using the same UD-Q4_K_XL
+weights, with image replies before and after the switch. A switch unloads
+and reloads; these are not concurrent resident models. This is not a test of
+two different checkpoints.
 
 ## Dual-XTX profile
 

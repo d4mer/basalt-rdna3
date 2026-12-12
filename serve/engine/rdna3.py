@@ -16,16 +16,26 @@ class HipEngine(ProcessEngine):
         super()._parse_done(" ".join(line.split()[:16]))
 
 
-def model_config(path, engine_bin, alias):
+def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     profile = Path(path).resolve()
     obj = json.loads(profile.read_text(encoding="utf-8"))
-    if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env"}:
-        raise ValueError("expected an RDNA3 profile with args and optional sampling and env")
+    if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights"}:
+        raise ValueError("expected an RDNA3 profile with args and optional sampling, env, weights and projector")
     args = obj.get("args")
     if not isinstance(args, list) or not all(isinstance(s, str) and s and "\0" not in s for s in args):
         raise ValueError("args must be an array of nonempty strings")
-    if any(w in args for w in ("--serve", "--batch", "--no-ple")):
+    if any(w in args for w in ("--serve", "--batch", "--no-ple", "--vision")):
         raise ValueError("expected native single-slot engine options")
+    views = None
+    if "weights" in obj:
+        from serve.engine.hip_pack import Views, ASSETS
+        if not isinstance(obj["weights"], str) or not obj["weights"]:
+            raise ValueError("weights must be a .basalt path")
+        if any(f in args for f in ("--pack", "--native", "--mtp", *ASSETS)):
+            raise ValueError("a weights file replaces all individual asset flags")
+        views = Views(profile.parent / obj["weights"])
+        for flag, value in views.paths.items():
+            args.extend((flag, str(value)))
     for flag in ("--pack", "--native", "--max-context", "--tensor-parallel", "--layer-split"):
         if args.count(flag) != 1 or args.index(flag) + 1 == len(args) or args[args.index(flag)+1].startswith("--"):
             raise ValueError(f"expected exactly one {flag} with a value")
@@ -46,7 +56,26 @@ def model_config(path, engine_bin, alias):
     if not (profile.parent / args[args.index("--native")+1]).is_file():
         raise ValueError("missing native GGUF")
     tok = pack / "tokenizer"
-    files = {n: (tok / n).read_bytes() for n in TOKENIZER_SECTIONS if (tok / n).is_file()}
-    return dict(engine_bin=os.path.abspath(engine_bin), args=args, cwd=str(profile.parent),
+    if views is None:
+        files = {n: (tok / n).read_bytes() for n in TOKENIZER_SECTIONS if (tok / n).is_file()}
+    else:
+        from serve.engine.modelfile import tokenizer_files
+        files = tokenizer_files(views.model)
+    encoder = None
+    if vision == "cpu":
+        name = obj.get("projector", obj.get("weights"))
+        if not isinstance(name, str) or not name:
+            raise ValueError("--vision cpu requires a projector path in the profile")
+        source = profile.parent / name
+        side = Path(vision_exe).resolve() if vision_exe else Path(engine_bin).resolve().with_name("basalt-vision")
+        if not source.is_file() or not side.is_file() or not os.access(side, os.X_OK):
+            raise ValueError("missing projector or basalt-vision executable")
+        with source.open("rb") as f:
+            magic = f.read(8)
+        if magic != b"BASALTMF" and not magic.startswith(b"GGUF"):
+            raise ValueError("expected GGUF or Basalt vision projector")
+        encoder = dict(vision_bin=str(side), mode="cpu", model=str(source), raw_projector=magic.startswith(b"GGUF"))
+        args.append("--vision")
+    return dict(hip_views=views, vision=encoder, engine_bin=os.path.abspath(engine_bin), args=args, cwd=str(profile.parent),
                 model_name=alias or "qwen3.8-flash-next", arch="qwen4exp", gpu_smi=[0, 1],
                 tokenizer=files, sampling=sampling, hip_env=env, items=[], start_lines=[])
