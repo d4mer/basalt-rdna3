@@ -209,7 +209,7 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
 def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     """The engine's gpu plan for a model (see model_plan), or the ValueError it gave; None for a model with no engine to
     ask. It runs the engine, so the models' plans are asked for at once."""
-    if not pack_model(a) or a.mock_engine:
+    if not pack_model(a) or a.mock_engine or a.rdna3:
         return None
     try:
         if gpu_text(a.gpu_mode) == "pool":
@@ -222,6 +222,15 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known, plan) -> dict:
     """What one configured model's file and flags imply, by the engine's own rules and without loading anything: its
     `plan` (plan_of) is the engine's answer. ModelError for what keeps the model from starting."""
+    if a.rdna3:
+        from serve.engine.rdna3 import model_config
+        if (a.mock_engine or file_engine or cli_engine or a.vision != "off" or a.model_cache_mib
+                or a.idle_sleep or a.gpu_mode or a.gpu_share or a.gpu):
+            raise ModelError("RDNA3: use text-only profiles, set engine flags in args and cards via ROCR_VISIBLE_DEVICES")
+        try:
+            return model_config(a.model, a.engine_bin, a.alias)
+        except (ValueError, OSError) as exc:
+            raise ModelError(f"{a.model}: {exc}") from None
     cfg = {}                                            # what the model file implies
     lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
     pack = pack_model(a)
@@ -415,7 +424,13 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine_type = ProcessEngine
+        if a.rdna3:
+            from serve.engine.rdna3 import HipEngine
+            engine_type = HipEngine
+            env.update(cfg["hip_env"])
+        engine = engine_type(cfg["engine_bin"], margs + gwords + gwarn_words, cwd=cfg.get("cwd"),
+                             log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
@@ -703,13 +718,13 @@ def main() -> int:
     def register() -> None:
         """Check each model with the engine and put its Service on the router, in the config's order. A model that fails
         is named and left out; the others serve."""
-        refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
+        refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin and not a.rdna3 else None
         try:
             checked = model_settings(ap, sys.argv[1:], refused)
         except ValueError as e:
             return give_up(f"--config: {e}")
         try:
-            known = engine_flags_of(engine_bin) if engine_bin else None
+            known = engine_flags_of(engine_bin) if engine_bin and not a.rdna3 else None
         except ValueError as e:
             return give_up(str(e))
         plans = parallel_map(lambda m: plan_of(m[0], m[2], m[3]), checked)

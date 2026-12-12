@@ -195,6 +195,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _reset_read(self) -> None:
         self.__dict__.setdefault("_ptl", threading.local()).state = None
 
+    console_stats = True
+
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
@@ -408,6 +410,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        if not self.console_stats:
+            return
         with self.wlock:                                # the console's figures from now on
             try:
                 proc.stdin.write("STATS\n")

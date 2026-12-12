@@ -443,6 +443,9 @@ list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
 
 [server]
+rdna3.flag = {action = "switch", scope = "command-line"}
+rdna3.help = "use the experimental dual-gfx1100 engine with local Qwen JSON profiles"
+rdna3.doc = {type = "switch", default = "off", text = "Use trusted RDNA3 profiles instead of .basalt files (see docs/rdna3.md)."}
 mock-engine.flag = {action = "switch"}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
