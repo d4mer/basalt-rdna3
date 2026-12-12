@@ -61,6 +61,17 @@ and GPU_MAX_HW_QUEUES string values. Set GPU visibility in the parent.
 One active generation; requests queue. Text only; no vision, strict grammar,
 NVML metrics, Windows, GLM or independent model-switching claim.
 
+## Dual-XTX profile
+
+[Example](../rdna3/dual-gfx1100.example.json) has the tested non-path values.
+Edit the five asset paths and the hipBLASLt tuning file to match the local
+pack, GGUF, expert profile, MTP files and ROCm version. The 100401 tuning
+file is specific to that library version. GPU order matters: the second
+card reserves more VRAM. Tested with two 24 GiB cards at PCIe 4 x16 and
+128 GiB host RAM; these are not universal defaults. The profile uses
+tensor-parallel decode, Q4 MTP depth 4, int8 KV, WMMA and cooperative
+prompt processing. SDMA refill and routed-tail skipping are disabled.
+
 ## Checks
 
 `QWEN_PROFILE=$PWD/qwen.json .venv/bin/python -m unittest discover -s tests/rdna3`
@@ -82,7 +93,10 @@ vs double CPU 7.32e-7/1.89e-7. Tested 24 rows at widths 256, 2560
 and 10240, exact in-place and disjoint, and batch position invariance.
 Real UD-Q4_K_XL smoke checks: authenticated chat, streaming, weather
 tool arguments, cold and cached marked-code retrieval at 36,121 prompt
-tokens. Not CUDA parity, a quality benchmark or full context qualification.
+tokens. Also recovered a single marker at 129,320 and all three separated
+markers at 250,219 uncached tokens, then answered an unrelated short
+question. These are functional tests, not CUDA parity, a quality benchmark
+or full context qualification.
 
 ## First operation: weighted FP32 row RMSNorm
 
