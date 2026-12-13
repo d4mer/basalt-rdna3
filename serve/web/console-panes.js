@@ -3,7 +3,14 @@
 const BTConsolePanes = (() => {
 const { $, clamp, num, fmt, p2, clock, gib, esc, html, kt, lim, tick, API, tail, stats, busyStats, nice, lines, poly, baseLine, spark, big, dur, cached } = BTConsoleKit;
 /* ---- Slots: 1 slot is one card across the panel, 2 side by side, 4 a 2x2 grid; past 4, two columns of compact rows ---- */
-const link = g => num(g.pcie_gen_max ?? g.pcie_gen) ? `Gen${g.pcie_gen_max ?? g.pcie_gen}${num(g.pcie_width) ? ` x${g.pcie_width}` : ""}` : "";
+// the link the data crosses: the host path when the card reports one (a card at Gen4 x16 behind a Gen3 x8 root
+// port moves a quarter of what its own link says), else the card's own link
+const link = g => {
+  const path = num(g.pcie_path_gen);
+  const gen = path ? g.pcie_path_gen : (g.pcie_gen_max ?? g.pcie_gen);
+  const width = path ? g.pcie_path_width : g.pcie_width;
+  return num(gen) ? `Gen${gen}${num(width) ? ` x${width}` : ""}` : "";
+};
 const bar = f => `<div class="bar4"><i style="width:${(clamp(f || 0, 0, 1) * 100).toFixed(1)}%"></i></div>`;
 const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
 const kn = n => n >= 1e6 ? kc(n) : kt(n);   // a slot's context: 262k, 1M from a million up

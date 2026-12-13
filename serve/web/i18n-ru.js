@@ -101,7 +101,6 @@ window.BASALT_LOCALES.ru = {
   "hardware.smClock": "Частота SM",
   "hardware.memoryClock": "Частота памяти",
   "hardware.pcieLink": "Линия PCIe",
-  "hardware.pcieHostPath": "Путь PCIe к хосту",
   "hardware.pcieHostPathNote": "канал, по которому хост доходит до карты: карта Gen4 x16 за корневым портом Gen3 x8 переносит четверть того, что показывает её собственный канал",
   "hardware.measuredHostToDevice": "Измеренная пропускная способность хост → устройство",
   "hardware.trafficIn": "Трафик входящий",
