@@ -201,29 +201,17 @@ batch client speaks an **inline dialect**: `ProcessEngine.prompt_handles = True`
 suppressed. The runtime side of that dialect is `BGEN/BGENI <slot>`, `BSTOP`, `BYIELD`, `BADM`, `BT`, `BDONE` and
 `INFO batch_slots=%d slot_cache=1`.
 
-Status: unit-tested against a mock engine only (`tests/rdna3/test_batch_inline.py`, and the
-`serve/tests/test_parallel.py` harness gained `--inline`, which makes the fake engine refuse `PROMPT`/`PROMPTI`).
-**`--slots N` has never been run on hardware**, and the per-slot VRAM figures below are computed from the runtime's
-`alloc_session`, not measured.
+Flash-Next uses `src/program/generate.cpp`, not `src/qwen35/q36_engine.cu`.
+The former implements int8 QSA KV and resident-cell streaming. The incomplete
+Q36 patch in rdna3/ is unrelated; **do not apply it** to this deployment.
 
-Cost of one conversation slot at `context_length = 262144`, from `alloc_session` / `copy_session`: 2 KV heads x 256
-dims x K and V x 4 bytes = 4096 B per token per layer, x 13 attention layers (12 at `full_attention_interval = 4`
-of 48, plus the MTP block) = 13.0 GiB, about 6.5 GiB per card on a tensor-parallel pair. Four slots at full context
-would need roughly 28 GiB a card. Four slots at 65536 is about what one slot costs today.
-
-## int8 KV cache: work in progress, does not compile
-
-`--kv int8` and `--kv-resident` on the command line are parsed for a different engine
-(`src/program/generate.cpp:3022-3023`); this engine allocates FP32 `kc`/`vc` unconditionally, so that flag is a
-no-op here. Half of an int8 KV cache port exists as [`rdna3/int8-kv-wip.patch`](../rdna3/int8-kv-wip.patch),
-against `src/qwen35/q36_engine.cu` at the pinned commit (upstream's shape: one signed byte per value, one FP16
-scale per 64 values per head, K and V apart; storage only, dequantized on read, FP32 accumulation kept).
-
-Applied as-is it **does not build**: the session members, `alloc_session`, `select` / `load_cur`, the VRAM estimate,
-the batch pointer tables, the three attention launch sites, `k_kv_f16` and `copy_session` still expect FP32. It has
-never been compiled or run, and int8 KV quality on this checkpoint is unmeasured. Do not deploy it without a
-`--diag-gpu-ref` KLD / top-1 comparison and long-context needle tests first; `copy_session` is the conversation-cache
-reuse path, where a wrong pitch corrupts a reused conversation rather than a fresh one.
+To test four slots, append `"--slots", "4"` to the profile args. Keep the
+profile's normal two-GPU settings. For N > 1 the adapter drops the solo
+tensor-parallel and pipeline-window switches, disables TP/DP prefill, and
+keeps the layer split. The runtime gates TP on batch == 0. It can reduce the
+slot count if memory is short: verify INFO batch_slots and concurrent content
+chunks, not just HTTP status or config. The test harness uses inline IDs
+(`tests/rdna3/test_batch_inline.py`).
 
 ## Web chat: recovering a stream that dropped
 
@@ -232,4 +220,13 @@ tokens already generated. `serve/replay.py` buffers a reply's frames per stream 
 last frame it saw (an out-of-range cursor now returns 410 rather than silently restarting); the client opts in with
 the `basalt_replay` control field, so plain API clients still see a disconnect cancel the generation, and Stop in
 the web UI sends an explicit `cancel`. Tested with `node tests/rdna3/replay.cjs` (torn frame, network failure,
-reload, expiry, explicit stop). Not yet exercised against a live dropped stream over LAN or Tailscale.
+reload, expiry, explicit stop). Live check: disconnected on LAN after 10 events, resumed over Tailscale; numbers 1 through 30 arrived exactly once.
+
+## Dual gfx1100 hardware check (2026-12-13)
+
+Flash-Next at 262144 with int8 KV, 32768 resident cells and --slots 4:
+two groups of two; four sessions on each GPU (0.51 GiB each per card).
+Two LAN and two tailnet clients streamed distinct 160-token answers with
+9.57 s common output and 124/128/122/123 content events in that interval.
+Also observed three probes decode beside a 221225-token conversation, with
+a fifth request queued and served. This is not a four-full-context soak.

@@ -53,7 +53,20 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
             raise ValueError(f"expected exactly one {flag} with a value")
     if args[args.index("--tensor-parallel")+1] != "2":
         raise ValueError("this profile requires --tensor-parallel 2")
-    env = obj.get("env", {})
+    # Flash-Next generate.cpp gates TP and DP on batch == 0. Keep the two
+    # layer stages, but do not advertise TP or force solo pipeline windows.
+    if slots > 1:
+        for option in ("--tensor-parallel", "--pipeline-windows"):
+            if option in args:
+                i = args.index(option)
+                if args.count(option) != 1 or i + 1 == len(args) or not args[i+1].isdigit():
+                    raise ValueError(f"expected one numeric {option}")
+                del args[i:i+2]
+        env = obj.get("env", {}).copy() if isinstance(obj.get("env", {}), dict) else None
+        if env is not None:
+            env.update(STRATA_DP_PREFILL="0", STRATA_TP_PREFILL="0")
+    else:
+        env = obj.get("env", {})
     if not isinstance(env, dict) or not all(
         (k.startswith("STRATA_") or k == "GPU_MAX_HW_QUEUES") and "=" not in k and isinstance(v, str)
         and "\0" not in k + v for k, v in env.items()
