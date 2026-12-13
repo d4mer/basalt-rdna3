@@ -38,6 +38,13 @@ class TestServer(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("QWEN_PROFILE"), "pass a real profile for tokenizer and template checks")
     def test_protocol(self):
+        self.check_protocol("QWEN_PROFILE", 9419)
+
+    @unittest.skipUnless(os.getenv("MAYA_PROFILE"), "pass the local Maya-M profile")
+    def test_maya_protocol(self):
+        self.check_protocol("MAYA_PROFILE", 9703)
+
+    def check_protocol(self, profile_var, hello):
         with tempfile.TemporaryDirectory() as tmp:
             engine = Path(tmp) / "pipe"
             engine.write_text(f"""#!{sys.executable}
@@ -51,10 +58,25 @@ for command in sys.stdin:
         continue
     assert command.startswith("GEN "), command.split()[0]
     n = len(command.split()[-1].split(","))
-    print("T 9419")
+    print("T {hello}")
     print(f"DONE 1 {{n}} 1.0 2.0 length 0 0 0 0 0 0 0 0.0 {{n}} 0 chunk=1 experts_streamed=0", flush=True)
 """)
             engine.chmod(0o700)
+            profile = os.environ[profile_var]
+            if profile_var == "MAYA_PROFILE":
+                config = model_config(profile, None, "example")
+                self.assertEqual(config["arch"], "glm5next")
+                obj = json.loads(Path(profile).read_text())
+                obj["maya_bin"] = str(engine)
+                pos = obj["args"].index("--glm-pack") + 1
+                obj["args"][pos] = str(Path(profile).resolve().parent / obj["args"][pos])
+                profile = Path(tmp) / "maya.json"
+                profile.write_text(json.dumps(obj))
+                for flag in ("--slots", "--parallel", "--batch"):
+                    profile.write_text(json.dumps(dict(obj, args=obj["args"] + [flag, "4"])))
+                    with self.assertRaises(ValueError):
+                        model_config(profile, None, None)
+                profile.write_text(json.dumps(obj))
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
@@ -63,7 +85,7 @@ for command in sys.stdin:
             keyfile = Path(tmp) / "key"
             keyfile.write_text(key)
             proc = subprocess.Popen([sys.executable, "-m", "serve.server", "--rdna3", "--model",
-                                     os.environ["QWEN_PROFILE"], "--alias", "example", "--engine-bin", str(engine),
+                                     str(profile), "--alias", "example", "--engine-bin", str(engine),
                                      "--host", "127.0.0.1", "--port", str(port), "--api-key-file", str(keyfile)])
             try:
                 for _ in range(100):

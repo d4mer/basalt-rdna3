@@ -1,4 +1,4 @@
-"""Qwen Flash-Next HIP backend. Model profiles are trusted local configuration."""
+"""Qwen Flash-Next and Maya-M HIP backend. Model profiles are trusted local configuration."""
 from pathlib import Path
 import json
 import os
@@ -20,13 +20,15 @@ class HipEngine(ProcessEngine):
 def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     profile = Path(path).resolve()
     obj = json.loads(profile.read_text(encoding="utf-8"))
-    if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights"}:
+    if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights", "maya_bin"}:
         raise ValueError("expected an RDNA3 profile with args and optional sampling, env, weights and projector")
     args = obj.get("args")
     if not isinstance(args, list) or not all(isinstance(s, str) and s and "\0" not in s for s in args):
         raise ValueError("args must be an array of nonempty strings")
     if any(w in args for w in ("--serve", "--no-ple", "--vision")):
         raise ValueError("expected native engine options, not the server's own")
+    if "maya_bin" in obj or "--glm-pack" in args:
+        return maya_config(profile, obj, alias, vision)
     if "--batch" in args and "--slots" in args:
         raise ValueError("--slots and --batch are the same flag here, name it once")
     slots = 1
@@ -103,4 +105,38 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
         args.append("--vision")
     return dict(hip_views=views, vision=encoder, engine_bin=os.path.abspath(engine_bin), args=args, cwd=str(profile.parent),
                 model_name=alias or "qwen3.8-flash-next", arch="qwen4exp", gpu_smi=[0, 1],
+                tokenizer=files, sampling=sampling, hip_env=env, items=[], start_lines=[])
+
+
+def maya_config(profile, obj, alias, vision):
+    """Trusted local text-only GLM profile. Maya multi=N is not BGEN."""
+    exe = obj.get("maya_bin")
+    if not isinstance(exe, str) or not Path(exe).is_absolute() or not Path(exe).is_file() or not os.access(exe, os.X_OK):
+        raise ValueError("maya_bin must be an absolute executable path")
+    if vision != "off" or "weights" in obj or "projector" in obj:
+        raise ValueError("Maya-M requires a text-only --glm-pack profile")
+    args = obj["args"]
+    flags = {"--glm-pack", "--max-context", "--expert-cache", "--prefill", "--kv-streaming",
+             "--expert-profile", "--vram-reserve-mib", "--vram-reserve-later-mib"}
+    opts = dict(zip(args[::2], args[1::2]))
+    if (2 * len(opts) != len(args) or opts.keys() - flags or any(v.startswith("-") for v in opts.values())
+            or "--glm-pack" not in opts or not opts.get("--max-context", "").isdigit()
+            or int(opts["--max-context"]) < 1):
+        raise ValueError("expected single-session Maya-M flags including --glm-pack and --max-context")
+    pack = profile.parent / opts["--glm-pack"]
+    for name in ("index.txt", "native_experts.txt", "dense.bin"):
+        if not (pack / name).is_file():
+            raise ValueError(f"missing Maya-M pack file: {name}")
+    files = {n: (pack / "tokenizer" / n).read_bytes() for n in TOKENIZER_SECTIONS}
+    meta = json.loads(files["tokenizer.json"])
+    if meta.get("pre") != "glm4" or meta.get("vocab_size") != 154880:
+        raise ValueError("expected GLM-5.3-Flash tokenizer")
+    env, sampling = obj.get("env", {}), obj.get("sampling", {})
+    if not isinstance(env, dict) or not all(
+        (k.startswith("MAYA_GLM_") or k == "MAYA_HIPBLASLT_TUNING") and "=" not in k
+        and isinstance(v, str) and "\0" not in k + v for k, v in env.items()
+    ) or not isinstance(sampling, dict):
+        raise ValueError("invalid Maya-M environment or sampling")
+    return dict(hip_views=None, vision=None, engine_bin=exe, args=args, cwd=str(profile.parent),
+                model_name=alias or "glm-5.3-flash-m", arch="glm5next", gpu_smi=[0, 1],
                 tokenizer=files, sampling=sampling, hip_env=env, items=[], start_lines=[])

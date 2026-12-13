@@ -230,3 +230,16 @@ Two LAN and two tailnet clients streamed distinct 160-token answers with
 9.57 s common output and 124/128/122/123 content events in that interval.
 Also observed three probes decode beside a 221225-token conversation, with
 a fifth request queued and served. This is not a four-full-context soak.
+
+## Maya-M (GLM-5.3-Flash) — staged, text only
+
+A trusted local model profile can select a separate Maya HIP executable with
+an absolute `maya_bin` path and `args` including `--glm-pack DIR --max-context 262144`.
+Use the Maya profile's sampling and tuning env only, not its server credentials.
+The router uses the pack's tokenizer and the glm5next dialect. Maya's
+single-session GEN protocol differs from its multiplexed multi=N mode;
+do not enable --parallel, --slots or --batch. This adapter does not port
+GLM kernels into the Flash-Next runtime. Hardware validation is pending.
+
+Run tests.rdna3.test_server with MAYA_PROFILE set to the local JSON file.
+The test substitutes a protocol fixture for Maya; no weights are loaded.
