@@ -28,7 +28,7 @@ export PATH=/opt/rocm/bin:$PATH ROCM_PATH=/opt/rocm/core
 cmake -S "$R" -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
-  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_Q6K_EXPERTS=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PREFILL_MMQ=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_Q6K_EXPERTS=ON \
   -DBASALT_ROOT="$B"
 cmake --build build-hip --target strata -j4
 ```
@@ -271,3 +271,32 @@ and routing warm-up vary). For 3884, 6185, 7721 and 34244 uncached prompt
 tokens, all four 1024-token responses overlapped 41.14 s; 70.5% batch MTP
 acceptance, 101.72 s wall time, first-token delays 9.6–58.8 s. Large prompt
 admissions can stall ongoing generation. Not a full-context stress test.
+
+## Prompt admission on busy dual gfx1100 (2026-12-13)
+
+Build **both** STRATA_PREFILL_MMQ and STRATA_MMQ_KQUANTS. The latter alone
+does not compile HIP MMQ. Run hip_prefill_mmq_kquant_test and
+hip_prefill_swiglu_quant_test on each device. In the four-slot trial above,
+retain STRATA_PF_FUSED=1, STRATA_PREFILL_HELP=1 and STRATA_PREFILL_RING=384.
+Look for "prompt experts on the fused int8 kernels" and nonzero "helped" in
+the engine's part logs. Prompt arithmetic can round differently from FP16.
+This is separate from the model weight quantization and int8 KV.
+
+Set STRATA_HIP_BUSY_CHUNK=12800 and STRATA_BATCH_DECODE_SHARE=0.20 in the
+engine environment. Busy chunk caps are opt-in: 8192, 10240, 12800, 16384
+or 20480; other values disable the cap. Split HIP MTP balances a fresh loan
+on a 256-token grid when other slots are decoding. Solo reads, explicit
+resume plans, forced layouts and TP/DP are not capped by this change.
+The decode allowance is a fraction of the preceding read duration, not a
+guaranteed latency. No change to admission count or context.
+
+Run tests/rdna3/live_mtp.py as above with --mode gaps on a fresh instance.
+Three streams emit at least 24 content events each, then a long fourth
+prompt arrives. Check the server logs for zero cached long prompt tokens.
+Observed worst client SSE gaps before -> after: 9251 tokens 10.36 -> 8.41 s;
+24611 tokens 12.30 -> 9.43 s. Incoming TTFT: 10.14 -> 8.12 s and 28.07 ->
+19.13 s. Uncapped MMQ got 14.03 s TTFT at 24K but stalled peers for 14.37 s.
+A 4K cap on the old non-MMQ build took 61.32 s TTFT; repeated expert passes
+are costly. These are sample measurements, not latency guarantees.
+The --mode long test completed in 88.98 s (46.25 s shared streaming),
+including 34244 uncached prompt tokens on one stream. Not a full 4x262K test.

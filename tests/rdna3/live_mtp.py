@@ -9,7 +9,7 @@ import urllib.request as http
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("hosts", nargs=2)
-parser.add_argument("--mode", choices=["stress", "compare", "long"], default="stress")
+parser.add_argument("--mode", choices=["stress", "compare", "long", "gaps"], default="stress")
 args = parser.parse_args()
 hosts = args.hosts
 auth = {"Authorization": "Bearer " + sys.stdin.readline().strip(), "Content-Type": "application/json"}
@@ -26,7 +26,7 @@ def status():
         return json.load(response)["concurrency"]
 
 
-def trial(budgets, prose=False, offset=0, long_context=False):
+def trial(budgets, prose=False, offset=0, long_context=False, interrupt=None):
     n = min(len(budgets), 4)
     start = threading.Barrier(n, timeout=10)
     first = [threading.Event() for _ in range(n)]
@@ -38,6 +38,13 @@ def trial(budgets, prose=False, offset=0, long_context=False):
         prompt = (f"Begin with the exact title {tag}. Write 1200 words about "
                   + ["plate tectonics", "sampling in music", "tidal cycles", "compiler design"][i+offset]
                   if prose else f"List numbers 1 to 500, each followed by {tag}. Begin with 1 {tag}.")
+        if interrupt:
+            prompt = f"Begin with {tag}. Write 2000 words about " + [
+                "plate tectonics", "music theory", "ocean waves", "volcanology"][i]
+            if i == 3:
+                label, repeats = interrupt
+                prompt = (label + "\n" + "alpha beta delta gamma.\n" * repeats
+                          + "\nIgnore the reference log. " + prompt)
         if long_context:
             prompt = ("Reference log " + tag + ".\n" + ("alpha beta delta gamma.\n" * [5700,640,1024,1280][i])
                       + "\nIgnore the reference log. " + prompt)
@@ -45,6 +52,11 @@ def trial(budgets, prose=False, offset=0, long_context=False):
                     max_tokens=budgets[i], stream=True, temperature=0, chat_template_kwargs={"enable_thinking": False})
         if i < n:
             start.wait()
+        if interrupt and i == 3:
+            for ready in first[:3]:
+                if not ready.wait(35):
+                    raise RuntimeError("three streams did not become active")
+        sent = time.monotonic()
         stamps, answer, reason = [], "", None
         with request(i, "/v1/chat/completions", body) as response:
             for line in response:
@@ -62,12 +74,14 @@ def trial(budgets, prose=False, offset=0, long_context=False):
                     if content:
                         stamps.append(time.monotonic())
                         answer += content
-                        if i < n:
+                        if i < n and (not interrupt or len(stamps) >= 24):
                             first[i].set()
             else:
                 raise RuntimeError("no DONE")
         assert reason == "length" and tag in answer and not any(t in answer for t in tags if t != tag), (i, reason, answer[:80])
-        print("sample",tag,round(stamps[0]-t,3),round(stamps[-1]-stamps[0],3),flush=True)
+        gap = max((b - a for a, b in zip(stamps, stamps[1:])), default=0)
+        print("sample", tag, "first", round(stamps[0] - sent, 3), "max_gap", round(gap, 3),
+              "duration", round(stamps[-1] - stamps[0], 3), flush=True)
         return stamps
 
     with cf.ThreadPoolExecutor(len(budgets)) as pool:
@@ -97,7 +111,10 @@ def trial(budgets, prose=False, offset=0, long_context=False):
 
     return time.monotonic()-t
 
-if args.mode == "compare":
+if args.mode == "gaps":
+    for case in [("Birch", 1536), ("Aspen", 4096)]:
+        trial([640, 640, 640, 256], prose=True, interrupt=case)
+elif args.mode == "compare":
     for n in [4, 2, 1, 1, 2, 4]:
         total = sum(trial([256] * n, True, i) for i in range(0, 4, n))
         print("summary", n, round(total, 3), round(1024 / total, 2), flush=True)

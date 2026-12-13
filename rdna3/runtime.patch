@@ -119,9 +119,10 @@ index 2e2e1e6..6ad49f1 100644
  }
  } // namespace strata::kernels
 diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 97c35e7..69de241 100644
 --- a/src/program/generate.cpp
 +++ b/src/program/generate.cpp
-@@ -15393,9 +15393,22 @@
+@@ -15393,9 +15393,22 @@ int main(int argc, char** argv) {
              int64_t pos[strata::kernels::kVerifyMaxT] = {};
              int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
              static size_t next_slot = 0;
@@ -146,3 +147,31 @@ diff --git a/src/program/generate.cpp b/src/program/generate.cpp
                  const int b = (int) ((next_slot + offset) % bs.size());
                  if (bs[(size_t) b].active) {
                      first[A] = S;
+@@ -17822,6 +17835,27 @@ int main(int argc, char** argv) {
+                     spn::PartFacts& f = seg_facts;
+                     f = spn::PartFacts{};
+                     f.a0 = a0; f.b0 = a0 + tokens; f.cap = o.prefill_chunk; f.host_plan_chunk = pf_plan_chunk;
++#if defined(STRATA_USE_HIP)
++                    // Split HIP: shrink fresh prompt loans only while live MTP slots need service.
++                    // Keep the original cap for exact checkpoint restores and fixed layouts.
++                    if (batch_mtp && !piped && !dp_on && !stages.empty() && batch_on() &&
++                        !o.prefill_head_alias && !g_plan_forced && exact == 0 && resume_plan.chunk <= 0) {
++                        static const int64_t busy_cap = []() -> int64_t {
++                            const char* v = std::getenv("STRATA_HIP_BUSY_CHUNK");
++                            if (!v) return 0;
++                            for (int n : {8192, 10240, 12800, 16384, 20480})
++                                if (std::to_string(n) == v) return n;
++                            return 0;
++                        }();
++                        if (busy_cap > 0 && tokens > busy_cap && f.cap > busy_cap) {
++                            const int64_t parts = (tokens + busy_cap - 1) / busy_cap;
++                            const int64_t per = (tokens + parts - 1) / parts;
++                            f.cap = std::min<int64_t>(busy_cap, ((per + 255) / 256) * 256);
++                            std::fprintf(stderr, "strata batch: busy prompt %lld, cap %lld\n",
++                                         (long long) tokens, (long long) f.cap);
++                        }
++                    }
++#endif
+                     f.stream_all_min = strata::prefill::Prefill::stream_all_min_tokens();
+                     f.idx_block = strata::kernels::qsa_real_shapes().idx_block;
+                     f.dp_on = dp_on; f.layer_split = !stages.empty();
