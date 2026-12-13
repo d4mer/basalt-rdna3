@@ -118,3 +118,31 @@ index 2e2e1e6..6ad49f1 100644
 +    basalt::kernels::native_qsa_gate_apply(attn, q_full, output, n_head, head_dim, stream);
  }
  } // namespace strata::kernels
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -15393,9 +15393,22 @@
+             int64_t pos[strata::kernels::kVerifyMaxT] = {};
+             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
+             static size_t next_slot = 0;
+-            // Each MTP slot uses two rows; rotate slots when more than four are active.
++            // On split RDNA3 the eight-row MTP graph has stalled at layer 46.
++            // Reuse the existing round-robin cursor; limit verification, not admission.
++            int row_limit = strata::kernels::kVerifyMaxT;
++#if defined(STRATA_USE_HIP)
++            if (batch_mtp && !stages.empty()) {
++                static const int limit = [] {
++                    const char* v = std::getenv("STRATA_HIP_MTP_WINDOW_SLOTS");
++                    const int n = v && std::strcmp(v, "2") == 0 ? 2 : 3;
++                    std::fprintf(stderr, "strata batch: HIP split MTP rotating at most %d slots per window\n", n);
++                    return 2 * n;
++                }();
++                row_limit = std::min(row_limit, limit);
++            }
++#endif
+             int A = 0;
+-            for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxT; ++offset) {
++            for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= row_limit; ++offset) {
+                 const int b = (int) ((next_slot + offset) % bs.size());
+                 if (bs[(size_t) b].active) {
+                     first[A] = S;

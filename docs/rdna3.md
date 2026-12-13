@@ -243,3 +243,31 @@ GLM kernels into the Flash-Next runtime. Hardware validation is pending.
 
 Run tests.rdna3.test_server with MAYA_PROFILE set to the local JSON file.
 The test substitutes a protocol fixture for Maya; no weights are loaded.
+
+## Split HIP batch MTP trial (2026-12-13)
+
+For the four-slot profile above add `--batch-mtp` to args and set
+`STRATA_BATCH_MTP_SERIAL=1` in env. Verify the engine reports one group,
+four slot drafters and nonzero batch proposal acceptance. This trades the
+two-group pipeline for per-slot speculation. On two 7900 XTXs we saw the
+unmodified eight-row verification window stall at layer 46. The patch
+limits split HIP MTP windows to three rotating slots (six rows), not three
+clients. The existing round-robin cursor advances after the last selected
+slot. The timeout remains intact. This is a workaround, not a diagnosis of
+the GPU stall. STRATA_HIP_MTP_WINDOW_SLOTS=2 is an unbenchmarked narrower
+option. The solo and non-MTP paths are unchanged.
+
+Live tests require an idle server. Feed the API key on stdin and supply two
+trusted origins (LAN and private overlay), without /v1:
+`python3 tests/rdna3/live_mtp.py "$LAN" "$TAIL" --mode stress < "$KEY_FILE"`.
+Use compare for four 256-token prose answers at concurrency 4,2,1,1,2,4;
+long for four synthetic prompts and 1024 generated tokens each.
+
+Two 4x160 runs had 6.54 and 4.03 s of common output; mixed budgets queued
+a fifth request. Four 384-token prose streams overlapped 19.79 s. The same
+four 256-token tasks took 14.97/11.17 s at concurrency four, 12.59/12.64 s
+in pairs and 14.64/14.51 s sequentially (wall time includes polling; cache
+and routing warm-up vary). For 3884, 6185, 7721 and 34244 uncached prompt
+tokens, all four 1024-token responses overlapped 41.14 s; 70.5% batch MTP
+acceptance, 101.72 s wall time, first-token delays 9.6–58.8 s. Large prompt
+admissions can stall ongoing generation. Not a full-context stress test.
