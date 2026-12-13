@@ -300,3 +300,26 @@ A 4K cap on the old non-MMQ build took 61.32 s TTFT; repeated expert passes
 are costly. These are sample measurements, not latency guarantees.
 The --mode long test completed in 88.98 s (46.25 s shared streaming),
 including 34244 uncached prompt tokens on one stream. Not a full 4x262K test.
+
+## Selective expert transfers (dual 7900 XTX, 2026-12-13)
+
+On the balanced MMQ profile above retain STRATA_FUSED_ROUTED=1,
+STRATA_FUSED_CPU_FRAC=0.6 and STRATA_FUSED_CPU_MAXT=8. Set
+STRATA_FUSED_ROUTED_MAX=12800 and STRATA_FUSED_PREFETCH=16. Check the
+engine log: a supported 9K single-chunk read shows walk 2 helped 2;
+a 24K busy read in two balanced chunks shows walk 4 helped 4. The walk
+can skip unused experts; the prefetch uses the prior read's routing counts
+to start likely next-layer transfers early. It does not prune model outputs.
+
+Client measurements (one run per configuration, cache and routing state
+can affect results): --mode gaps 9251 tokens, worst gap 8.41 -> 7.19 s,
+first token 8.12 -> 6.94 s; 24611 tokens, worst gap 9.43 -> 7.88 s,
+first token 19.13 -> 15.78 s. --mode long 88.98 -> 83.49 s; all 4 x
+1024 outputs overlapped for 47.26 s. Five varied uncached ID-retrieval
+prompts (2991/8380/17300/5043/11110 tokens) all returned the same IDs;
+prompt ms before 5090/6166/11107/5516/6568, after 3844/6324/11046/3830/6202.
+The 8K sample regressed slightly. No guarantee for other hardware or prompts.
+
+Check every hop in the PCIe tree under load, not just the GPU endpoint's
+current_link_speed and current_link_width. On this host the endpoints
+reported Gen4 x16 while each host-facing link negotiated Gen3 x8.
