@@ -101,6 +101,8 @@ window.BASALT_LOCALES.en = {
   "hardware.smClock": "SM clock",
   "hardware.memoryClock": "Memory clock",
   "hardware.pcieLink": "PCIe link",
+  "hardware.pcieHostPath": "PCIe host path",
+  "hardware.pcieHostPathNote": "the link the host reaches the card through: a card at Gen4 x16 behind a Gen3 x8 root port moves a quarter of what its own link says",
   "hardware.measuredHostToDevice": "Measured host-to-device bandwidth",
   "hardware.trafficIn": "Traffic in",
   "hardware.trafficOut": "Traffic out",

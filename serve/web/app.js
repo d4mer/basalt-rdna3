@@ -473,6 +473,9 @@ function gpuDetail(g) {
   const sm = g.sm_clock, mem = g.mem_clock, h2d = g.h2d_gbps, held = g.expert_slots, thr = g.throttle;
   return cells([when(sm, [esc(BTI18N.t('hardware.smClock')), `${fmt(sm)} <span class="u">MHz</span>`]), when(mem, [esc(BTI18N.t('hardware.memoryClock')), `${fmt(mem)} <span class="u">MHz</span>`]),
     link(g) ? [esc(BTI18N.t('hardware.pcieLink')), esc(link(g))] : null,
+    when(num(g.pcie_path_gen) && (g.pcie_path_gen !== (g.pcie_gen_max ?? g.pcie_gen) || g.pcie_path_width !== g.pcie_width) ? 1 : null,
+      [esc(BTI18N.t('hardware.pcieHostPath')), `Gen${g.pcie_path_gen}${num(g.pcie_path_width) ? ` x${g.pcie_path_width}` : ""}`,
+        BTI18N.t('hardware.pcieHostPathNote')]),
     when(h2d, [esc(BTI18N.t('hardware.hostToGpu')), `${h2d} <span class="u">GB/s</span>`, BTI18N.t('hardware.measuredHostToDevice')]),
     [esc(BTI18N.t('hardware.trafficIn')), mb(g.pcie_rx_mb)], [esc(BTI18N.t('hardware.trafficOut')), mb(g.pcie_tx_mb)],
     when(held, [esc(BTI18N.t('hardware.expertsHeld')), fmt(held)]), when(thr, [esc(BTI18N.t('hardware.throttling')), thr || esc(BTI18N.t('hardware.throttleNone'))])]);

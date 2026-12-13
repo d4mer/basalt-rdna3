@@ -1,7 +1,7 @@
 """Hardware readings for GET /metrics, sampled once a second on a background thread.
 
-GPU readings come from NVML through ctypes; CPU, RAM and disk from psutil, falling back to /proc (no disk rate).
-Unreadable values are None and never stop the server.
+GPU readings come from NVML through ctypes (NVIDIA) or from the kernel's sysfs (AMD); CPU, RAM and disk from
+psutil, falling back to /proc (no disk rate). Unreadable values are None and never stop the server.
 """
 from __future__ import annotations
 
@@ -204,8 +204,294 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
 
 
 def gpu_reader(index=0):
-    """The card's readings, from NVML."""
-    return _Nvml(index)
+    """The card's readings: from NVML when the host has an NVIDIA card, else from the kernel's sysfs (AMD)."""
+    reader = _Nvml(index)
+    if reader.ok():
+        return reader
+    return _Amd(index)
+
+
+# ------------------------------------------------------------------------------------------------ AMD (ROCm)
+# NVML is NVIDIA's own library: on an AMD host the sampler found no card at all, the dashboard said "No GPU
+# readings" and /metrics had an empty gpus list. The kernel's sysfs carries the same readings (the load, the
+# VRAM, the temperature, the power, the clocks and the PCIe link), so an AMD card is read from there. The cards
+# are numbered as ROCm numbers them: ROCR_VISIBLE_DEVICES first (by its GPU-<id>), else by PCI address.
+
+_AMD_VENDOR = "0x1002"
+_PCI_GENS = ((2.5, 1), (5.0, 2), (8.0, 3), (16.0, 4), (32.0, 5), (64.0, 6))
+
+
+def _read(path, default=None):
+    """A file's text, stripped; None when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fp:
+            return fp.read().strip()
+    except OSError:
+        return default
+
+
+def _int_or_none(text):
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _amd_full_address(address):
+    """A PCI address with its domain spelled out ("0d:00.0" -> "0000:0d:00.0"), as sysfs spells it."""
+    text = str(address or "").strip().lower()
+    if not text:
+        return ""
+    parts = text.split(":")
+    if len(parts) == 2:
+        return f"0000:{parts[0]}:{parts[1]}"
+    return text
+
+
+def _amd_pci_cards():
+    """The AMD cards as (pci address, device directory), by PCI address."""
+    out = []
+    root = "/sys/class/drm"
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for name in names:
+        if not name.startswith("card"):
+            continue
+        dev = os.path.join(root, name, "device")
+        if _read(os.path.join(dev, "vendor")) != _AMD_VENDOR:
+            continue
+        if not os.path.exists(os.path.join(dev, "gpu_busy_percent")):
+            continue                       # a connector without a card behind it
+        out.append((os.path.basename(os.path.realpath(dev)), dev))
+    return out
+
+
+def _amd_rocm_ids():
+    """{pci address: the ROCm id (GPU-<hex>)} from the KFD topology."""
+    out = {}
+    nodes = "/sys/class/kfd/kfd/topology/nodes"
+    try:
+        entries = sorted(os.listdir(nodes))
+    except OSError:
+        return out
+    for entry in entries:
+        props = os.path.join(nodes, entry, "properties")
+        loc, uid = _read(os.path.join(props, "location_id")), _read(os.path.join(props, "unique_id"))
+        if loc is None or uid is None:
+            continue
+        try:
+            place, unique = int(loc, 0), int(uid, 0)
+        except ValueError:
+            continue
+        bus, dev = (place >> 8) & 0xFF, (place >> 3) & 0x1F
+        out[f"0000:{bus:02x}:{dev:02x}.0"] = f"GPU-{unique:014x}"
+    return out
+
+
+def _amd_cards():
+    """The AMD cards in ROCm's order: ROCR_VISIBLE_DEVICES first (by its GPU-<id>, else by its index), else by
+    PCI address. Cached: the cards do not move while the server runs."""
+    global _amd_cards_cache
+    if _amd_cards_cache is not None:
+        return _amd_cards_cache
+    by_pci = sorted(_amd_pci_cards())
+    ids = _amd_rocm_ids()
+    visible = os.environ.get("ROCR_VISIBLE_DEVICES", "").strip()
+    picked = []
+    for token in visible.split(","):
+        token = token.strip().lower()
+        if not token:
+            continue
+        hit = None
+        if token.startswith("gpu-"):
+            for card in by_pci:
+                if ids.get(card[0]) == token:
+                    hit = card
+                    break
+        elif token.isdigit():
+            i = int(token)
+            if 0 <= i < len(by_pci):
+                hit = by_pci[i]
+        if hit is not None and hit not in picked:
+            picked.append(hit)
+    _amd_cards_cache = picked if picked else by_pci
+    return _amd_cards_cache
+
+
+_amd_cards_cache = None
+_amd_names_cache = None
+
+
+def _amd_card_names():
+    """{pci address: the card's name}, from one lspci query; the marketing name in brackets when it has one."""
+    global _amd_names_cache
+    if _amd_names_cache is not None:
+        return _amd_names_cache
+    names = {}
+    try:
+        import re
+        import subprocess
+        out = subprocess.run(["lspci", "-mm", "-nn"], capture_output=True, text=True, timeout=10)
+        for line in out.stdout.splitlines():
+            fields = re.findall(r'"([^"]*)"', line)
+            address = line.split()[0] if line.split() else ""
+            if len(fields) < 3 or not address:
+                continue
+            name = fields[2].strip()
+            if "[" in name and "]" in name:
+                name = name[name.index("[") + 1:name.index("]")]
+            names[_amd_full_address(address)] = name
+    except Exception:  # noqa: BLE001 - a name is a nicety, never a reason to fail
+        pass
+    _amd_names_cache = names
+    return names
+
+
+def _amd_rocm_version():
+    """The ROCm version, as the driver line shows it."""
+    for path in ("/opt/rocm/core/.info/version", "/opt/rocm/.info/version"):
+        text = _read(path)
+        if text:
+            return f"ROCm {text}"
+    return None
+
+
+def _amd_clock(path):
+    """A clock in MHz, from a pp_dpm_* file (the states, the current one marked with "*")."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fp:
+            lines = fp.read().splitlines()
+    except OSError:
+        return None
+    current = [line for line in lines if "*" in line] or lines
+    for line in current:
+        for word in line.replace(":", " ").split():
+            if word.lower().endswith("mhz"):
+                return _int_or_none(word[:-3])
+    return None
+
+
+def _amd_pcie_gen(text):
+    """The PCIe generation a link speed names ("8.0 GT/s PCIe" -> 3)."""
+    if not text:
+        return None
+    head = text.split()[0]
+    try:
+        speed = float(head)
+    except ValueError:
+        return None
+    for limit, gen in _PCI_GENS:
+        if speed <= limit:
+            return gen
+    return None
+
+
+class _Amd:
+    """One AMD card's readings, from the kernel's sysfs: the load, the VRAM, the temperature, the power, the clocks
+    and the PCIe link. The link the host transfers really cross (the root port's) is reported beside the card's own:
+    a card at Gen4 x16 behind a Gen3 x8 root port moves a quarter of what its own link says."""
+
+    def __init__(self, index=0):
+        cards = _amd_cards()
+        self.bdf = None
+        self.dev = None
+        if 0 <= index < len(cards):
+            self.bdf, self.dev = cards[index]
+        self._hwmon = self._find_hwmon()
+        self._root = self._find_root_port()
+
+    def _find_hwmon(self):
+        if not self.dev:
+            return None
+        base = os.path.join(self.dev, "hwmon")
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            return None
+        for name in names:
+            path = os.path.join(base, name)
+            if os.path.exists(os.path.join(path, "temp1_input")):
+                return path
+        return None
+
+    def _find_root_port(self):
+        """The root port the card's path starts at: the link the host transfers cross."""
+        if not self.bdf:
+            return None
+        try:
+            here = os.path.realpath(os.path.join("/sys/bus/pci/devices", self.bdf))
+        except OSError:
+            return None
+        parent = os.path.dirname(here)
+        root = None
+        while parent.startswith("/sys/devices/pci"):
+            if (_read(os.path.join(parent, "class")) or "").startswith("0x0604"):
+                root = parent            # the outermost bridge wins: the root port the host reaches the card through
+            parent = os.path.dirname(parent)
+        return root
+
+    def ok(self):
+        return self.dev is not None
+
+    def bus_id(self):
+        return self.bdf
+
+    def name(self):
+        return _amd_card_names().get(self.bdf)
+
+    def driver_version(self):
+        return _amd_rocm_version()
+
+    def cuda_version(self):
+        return None                        # there is no CUDA on an AMD host
+
+    def _link(self, directory):
+        """A PCI device's negotiated link: (generation, width) and the maximum generation."""
+        if not directory:
+            return None, None, None
+        gen = _amd_pcie_gen(_read(os.path.join(directory, "current_link_speed")))
+        width = _int_or_none(_read(os.path.join(directory, "current_link_width")))
+        gen_max = _amd_pcie_gen(_read(os.path.join(directory, "max_link_speed")))
+        return gen, width, gen_max
+
+    def read(self):
+        out = {}
+        dev = self.dev
+        if not dev:
+            return out
+        util = _int_or_none(_read(os.path.join(dev, "gpu_busy_percent")))
+        if util is not None:
+            out["util"] = util
+        used = _int_or_none(_read(os.path.join(dev, "mem_info_vram_used")))
+        total = _int_or_none(_read(os.path.join(dev, "mem_info_vram_total")))
+        if used is not None:
+            out["mem_used"] = used
+        if total is not None:
+            out["mem_total"] = total
+        if self._hwmon:
+            temp = _int_or_none(_read(os.path.join(self._hwmon, "temp1_input")))
+            if temp is not None:
+                out["temp"] = temp / 1000.0
+            power = _int_or_none(_read(os.path.join(self._hwmon, "power1_average")))
+            if power is not None:
+                out["power"] = power / 1e6
+            limit = _int_or_none(_read(os.path.join(self._hwmon, "power1_cap")))
+            if limit is not None:
+                out["power_limit"] = limit / 1e6
+        out["sm_clock"] = _amd_clock(os.path.join(dev, "pp_dpm_sclk"))
+        out["mem_clock"] = _amd_clock(os.path.join(dev, "pp_dpm_mclk"))
+        own = os.path.join("/sys/bus/pci/devices", self.bdf) if self.bdf else None
+        gen, width, gen_max = self._link(own)
+        out["pcie_gen"] = gen
+        out["pcie_width"] = width
+        out["pcie_gen_max"] = gen_max
+        path_gen, path_width, _ = self._link(self._root)
+        out["pcie_path_gen"] = path_gen
+        out["pcie_path_width"] = path_width
+        return out
+
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
@@ -256,7 +542,7 @@ class _CpuRamFallback:
 
 # ------------------------------------------------------------------------------------------------ the sampler
 GPU_KEYS = ("util", "mem_used", "mem_total", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
-            "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle")
+            "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle", "pcie_path_gen", "pcie_path_width")
 SERIES = ("tok_s", "prefill_tok_s_mean", "disk_read_mb")      # series kept as history
 GPU_SERIES = ("util", "power", "temp", "mem_used", "pcie_rx_mb", "pcie_tx_mb")     # per-card series kept as history
 

@@ -101,6 +101,8 @@ window.BASALT_LOCALES.tr = {
   "hardware.smClock": "SM saati",
   "hardware.memoryClock": "Bellek saati",
   "hardware.pcieLink": "PCIe bağlantısı",
+  "hardware.pcieHostPath": "Host PCIe yolu",
+  "hardware.pcieHostPathNote": "kartın host üzerinden bağlandığı bağlantı: bir Gen3 x8 kök port arkasındaki Gen4 x16 kart, kendi bağlantısının dörtte birini taşır",
   "hardware.measuredHostToDevice": "Ölçülen ana makine→aygıt bant genişliği",
   "hardware.trafficIn": "Gelen trafik",
   "hardware.trafficOut": "Giden trafik",

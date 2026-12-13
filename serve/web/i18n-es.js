@@ -101,6 +101,8 @@ window.BASALT_LOCALES.es = {
   "hardware.smClock": "Reloj SM",
   "hardware.memoryClock": "Reloj de memoria",
   "hardware.pcieLink": "Enlace PCIe",
+  "hardware.pcieHostPath": "Ruta PCIe al host",
+  "hardware.pcieHostPathNote": "el enlace por el que el host llega a la tarjeta: una tarjeta Gen4 x16 tras un puerto raíz Gen3 x8 mueve la cuarta parte de lo que dice su propio enlace",
   "hardware.measuredHostToDevice": "Ancho de banda medido de host a GPU",
   "hardware.trafficIn": "Tráfico de entrada",
   "hardware.trafficOut": "Tráfico de salida",

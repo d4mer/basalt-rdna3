@@ -101,6 +101,8 @@ window.BASALT_LOCALES.zh = {
   "hardware.smClock": "SM 频率",
   "hardware.memoryClock": "显存频率",
   "hardware.pcieLink": "PCIe 链路",
+  "hardware.pcieHostPath": "PCIe 主机路径",
+  "hardware.pcieHostPathNote": "主机访问显卡所经过的链路：位于 Gen3 x8 根端口之后的 Gen4 x16 显卡，其实际带宽只有自身链路的四分之一",
   "hardware.measuredHostToDevice": "实测主机到 GPU 带宽",
   "hardware.trafficIn": "流入流量",
   "hardware.trafficOut": "流出流量",
