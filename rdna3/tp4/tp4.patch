@@ -1,0 +1,262 @@
+--- a/generate.cpp
++++ b/generate.cpp
+@@ -2724,6 +2724,7 @@
+ #endif
+ 
+ #include "gate.hpp"
++#include "controller.inc"
+ int main(int argc, char** argv) {
+  JsonGate gate;
+ #if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
+@@ -5919,7 +5920,9 @@
+     // TENSOR PARALLEL by id (--tensor-parallel 2): both caches hold every layer - the ranking dealt out alternately, so
+     // each card holds half of every layer's hot experts (decided here, before the caches are sized: tp_on follows)
+     // [claude] df2q4 TP: DFlash2 alone (--draft-fallback none) takes TP as --mtp does (tp_on below), so it gets the deal too
+-    const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
++    const bool tp4=o.batch==4 && o.serve && o.tensor_parallel==2 && o.batch_mtp && o.max_context==262144 && (o.mtp_max_t>0?o.mtp_max_t:o.spec)==4;
++    if(o.batch && o.tensor_parallel && !tp4){std::fprintf(stderr,"TP4: invalid profile\n");return 1;}
++    const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && (o.batch == 0 || tp4) &&
+                           o.peer_device < 0 &&
+                           (!o.mtp.empty() || (o.draft == "dflash2" && o.draft_fallback == "none" && o.serve)) && o.spec >= 2;
+     if (multi_gpu) {
+@@ -6115,8 +6118,9 @@
+     // stages' sessions stay (the prompt is read layer-split into them, then handed over: tp_state_move).
+     // [claude] df2q4 TP: --draft dflash2 --draft-fallback none drafts without the MTP layer: TP takes it as it takes --mtp
+     const bool tp_df2_solo = o.draft == "dflash2" && o.draft_fallback == "none" && o.serve;
+-    const bool tp_on = o.tensor_parallel != 0 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
++    const bool tp_on = o.tensor_parallel != 0 && multi_gpu && stages.size() == 1 && !split_same && (o.batch == 0 || tp4) &&
+                        o.peer_device < 0 && (!o.mtp.empty() || tp_df2_solo) && o.spec >= 2;
++    if(tp4&&!tp_on)return 1;
+     const bool tp2 = tp_on && o.tensor_parallel == 2;   // experts by id: two residency tables (host_res, host_res1)
+     if (o.tensor_parallel && !tp_on)
+         std::fprintf(stderr, "strata generate: --tensor-parallel is off (needs a layer split on two GPUs, --mtp with "
+@@ -6514,12 +6518,16 @@
+             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+             const strata::core::OnDevice on_k(dev);
+-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
++            const auto& sg=tp4?tp_g[k]:g;
++            auto rope4=tp4?stage_rope(dev):nullptr;
++            const int64_t lo4=tp4?0:lo,hi4=tp4?g.n_layers:hi;
++            const uint64_t bytes = strata::core::session_bytes(sg, o.max_context, K, lo4, hi4,rope4);
++            if(tp4){size_t fb=0,tb=0;if(!bytes||cudaMemGetInfo(&fb,&tb)!=cudaSuccess||fb<4*bytes+(2048ull<<20)){std::fprintf(stderr,"TP4: inadequate VRAM before cache placement\n");return 1;}}
+             if (k == 0) bytes0 = bytes;
+             for (int b = 0; b < fit; ++b) {
+                 auto u = std::make_unique<strata::core::SessionState>();
+                 void* buf = nullptr;
+-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
++                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(sg, o.max_context, K, buf, *u, lo4, hi4,rope4) == 0) {
+                     cudaGetLastError();
+                     if (buf != nullptr) cudaFree(buf);
+                     size_t fb = 0, tb = 0;
+@@ -6530,7 +6538,7 @@
+                     fit = b;
+                     break;
+                 }
+-                strata::core::session_zero(*u, g, nullptr, nullptr);
++                strata::core::session_zero(*u, sg, nullptr, nullptr);
+                 bslot_ss[k].push_back(std::move(u));
+             }
+             cudaDeviceSynchronize();
+@@ -6563,6 +6571,7 @@
+         }
+     }
+ 
++    if(tp4&&(o.batch!=4||!batch_mtp||o.batch_groups>1)){std::fprintf(stderr,"TP4: four serial MTP slots required\n");return 1;}
+     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
+     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+     strata::core::MtpDrafter mtp;
+@@ -11630,7 +11639,7 @@
+             }
+         }
+         // each stage's verifier gets its stage's slot sessions
+-        if (o.batch > 0) {
++        if (o.batch > 0 && !tp4) {
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                 std::vector<strata::core::SessionState*> ptrs;
+                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
+@@ -11740,11 +11749,18 @@
+ #endif
+                 }
+                 if (!tpv[r].init(tp_w[r].table(), tp_g[r], tp_ss[r], hits_r,
+-                                 r == 1 ? (gs.head.loaded() ? &gs.head : nullptr) : nullptr, o.spec, err)) {
++                                 r == 1 ? (gs.head.loaded() ? &gs.head : nullptr) : nullptr, tp4?8:o.spec, err)) {
+                     std::fprintf(stderr, "strata serve: --tensor-parallel: CUDA%d's verifier: %s%s\n", tp_dev[r], err.c_str(),
+                                  vram_free_note().c_str());
+                     return 1;
+                 }
++                if(tp4){
++                    std::vector<strata::core::SessionState*> local;
++                    for(auto& slot:bslot_ss[r])local.push_back(slot.get());
++                    if(local.size()!=4||!tpv[r].init_slots(local,err)){std::fprintf(stderr,"TP4 init: %s\n",err.c_str());return 1;}
++                    tpv[r].set_batch_graph_limit(8);
++                    std::fprintf(stderr,"TP4 rank %d: four slot shards initialized\n",r);
++                }
+                 tpv[r].set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                 {   // --pcie-frac 0: no PCIe share path in the TP windows either (as `ver` below)
+                     const char* po = std::getenv("STRATA_PCIE_OFF");
+@@ -15294,9 +15310,18 @@
+             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
+             return true;
+         };
++        auto move4=[&](int b,int64_t cells,bool into,std::string& e){
++            if(b<0||b>=4||cells<0||cells>o.max_context||tp_state_tp){e="TP4 bad stage state";return false;}
++            tp_pre_join();tp_clean_cells=-1;tp_moved_cells=-1;
++            for(int r:tp_dev){strata::core::OnDevice on(r);if(cudaDeviceSynchronize()!=cudaSuccess){e="TP4 transfer drain";return false;}}
++            strata::core::SessionState* a[]={&ss,&stages[0]->ss};
++            strata::core::SessionState* q[]={bslot_ss[0][b].get(),bslot_ss[1][b].get()};
++            const int64_t lows[]={0,split_at[0]};
++            return strata::core::tp_state_move(g,tp_g,a,tp_dev,2,lows,q,tp_dev,cells,into,e,0);
++        };
+         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+             const int64_t upto = (int64_t) ids.size();
+-            if (slot_copy_direct) {
++            if(tp4){if(!move4(b,upto,true,e))return false;}else if (slot_copy_direct) {
+                 if (!direct_slot_copy(true, b, ids, e)) return false;
+             } else
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+@@ -15343,7 +15368,13 @@
+             conversations.take_reuse();
+             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+-            if (slot_copy_direct && at == nullptr) {
++            if(tp4){
++                if(!move4(b,upto,false,e))return false;
++                if(at)for(int r=0;r<2;r++){
++                    strata::core::OnDevice on(tp_dev[r]);
++                    if(!strata::core::conversation_checkpoint_restore(r?at->stage_parts[0]:*at,r?stages[0]->ss:ss,g,e)||cudaDeviceSynchronize()!=cudaSuccess)return false;
++                }
++            }else if (slot_copy_direct && at == nullptr) {
+                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
+             } else
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+@@ -15465,7 +15496,9 @@
+                 bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
+             }
+             const Clock::time_point w0 = Clock::now();
+-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
++            strata::core::Tp4Pair pair4;
++            if (!(tp4?(pair4.stage(dv,S,rows,tok,pos,err)&&pair4.execute(win_pool_fn,tp_pool_user,outb,err)):
++                 ver.run_slot_rows(rows,S,tok,pos,win_pool_fn,win_pool_user,outb,err)) || drive.d.failed) {
+                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                 return false;
+             }
+@@ -15488,18 +15521,21 @@
+             for (int a = 0; a < A; ++a) {
+                 const int b = active[a], i = first[a];
+                 const BSlot& sl = bs[(size_t) b];
+-                if(!gate.pick(b,ver,i,outb[i])){std::printf("ERR grammar mask failed\n");return false;}
++                if(!gate.pick(b,dv,i,outb[i])){std::printf("ERR grammar mask failed\n");return false;}
+                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
+                 keep[b] = !gate.active(b) && batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
+                           sl.produced + 2 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + 3 <= o.max_context ? 2 : 1;
+             }
+-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
++            unsigned mask4=0;
++            if(tp4)for(int b=0;b<4;b++)if(gate.active(b))mask4|=1u<<b;
++            if (!(tp4?pair4.commit_completed(dv,keep.data(),mask4,err):(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+                 std::printf("ERR %s\n", err.c_str());
+                 return false;
+             }
+             const Clock::time_point w2 = Clock::now();
+             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
+             bt_run += msd(w0, w1);
++            if(tp4 && (bt_windows==0 || bt_windows%256==0))std::fprintf(stderr,"TP4 committed rows=%d slots=%d grammar=%u\n",S,A,mask4);
+             bt_commit += msd(w1, w2);
+             ++bt_windows;
+             for (int a = 0; a < A; ++a) {
+@@ -15510,7 +15546,7 @@
+                 const int b = active[t];
+                 BSlot& sl = bs[(size_t) b];
+                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
+-                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
++                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || dv.nonfinite_in(r);
+                 if (nf) {
+                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
+@@ -15550,7 +15586,7 @@
+                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+-                                        ver.final_R_all() + (size_t) first[t] * stride,
++                                        dv.final_R_all() + (size_t) first[t] * stride,
+                                         2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                         !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+@@ -20254,7 +20290,7 @@
+                     break;
+                 }
+                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
+-                if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
++                if (merged && use_mtp && !mtp.prefill(dv.final_R_all(), window.data() + 1, T - 1, p, err)) {
+                     if (adapt_thr.joinable()) adapt_thr.join();
+                     std::printf("ERR %s\n", err.c_str());
+                     return 1;
+@@ -20595,7 +20631,7 @@
+                 }
+                 const auto tc1 = Clock::now();
+                 if (cont) {
+-                    ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
++                    dv.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                     BSlot& sl = bs[(size_t) admit_slot];
+                     if (ckpt_pool.on())
+                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+@@ -20610,7 +20646,7 @@
+                     sl.t0 = Clock::now();
+                     sl.ids = live;
+                     if (batch_mtp) {
+-                        if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
++                        if (!slot_mtp[(size_t) admit_slot]->draft_first(1, dv.final_R_all(), sl.x,
+                                                                         sl.p - 1, sl.draft.data(), err)) {
+                             std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
+                                          admit_slot, err.c_str());
+--- a/verify.cpp
++++ b/verify.cpp
+@@ -4359,7 +4359,7 @@
+     SessionState& ss = *ss_;
+     volatile uint32_t* const seq = h_seq_;
+     volatile uint32_t* const flag = h_flag_;
+-    const int G = groups_[T] > 0 ? groups_[T] : 1;
++    const int G = last_batch_ ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+     const int64_t rb = tp_ ? tp_lb_ : lb_, re = tp_ ? tp_le_ : le_;
+     const int64_t steps = (re - rb) * G;
+@@ -6215,3 +6215,5 @@
+ #endif
+ 
+ }  // namespace strata::core
++
++#include "pair.inc"
+--- a/strata/core/verify.hpp
++++ b/strata/core/verify.hpp
+@@ -485,6 +485,8 @@
+     TpLink tpl_;
+     int64_t tp_lb_ = 0, tp_le_ = 0;              ///< the layers whose routed experts are this card's
+     Verifier* tp_peer_ = nullptr;
++    friend struct Tp4Pair;
++    bool tp4_execute(PoolMultiFn,void*,int32_t*,std::string&);
+     uint32_t tp_epoch_ = 0;                      ///< the window's epoch (rank 0's value, written to both cards' words)
+     uint32_t* h_tp_epoch_ = nullptr; uint32_t* m_tp_epoch_ = nullptr;   // mapped: the host's epoch word
+     uint32_t* tp_epoch_d_ = nullptr;             ///< device: the graph's copy of it (tp_window_begin)
+--- a/serve/engine/rdna3.py
++++ b/serve/engine/rdna3.py
+@@ -58,7 +58,7 @@
+     # Flash-Next generate.cpp gates TP and DP on batch == 0. Keep the two
+     # layer stages, but do not advertise TP or force solo pipeline windows.
+     if slots > 1:
+-        for option in ("--tensor-parallel", "--pipeline-windows"):
++        for option in (("--pipeline-windows",) if slots == 4 and "--batch-mtp" in args else ("--tensor-parallel", "--pipeline-windows")):
+             if option in args:
+                 i = args.index(option)
+                 if args.count(option) != 1 or i + 1 == len(args) or not args[i+1].isdigit():
+--- a/serve/delta_guard.py
++++ b/serve/delta_guard.py
+@@ -7,7 +7,7 @@
+     return (binary==root/'basalt-json' and cfg.get('arch')=='qwen4exp' and '--batch-mtp' in args
+             and '--slots' in args and args[args.index('--slots')+1]=='4'
+             and cfg.get('tokenizer',{}).get('vocab.json')==(root/'vocab.json').read_bytes()
+-            and hashlib.sha256(binary.read_bytes()).hexdigest()=='3e32872c4bd58da90f6d96d81e310d498a4c39bc29e37f55fd6e98c2a687d53f')
++            and hashlib.sha256(binary.read_bytes()).hexdigest()=='92fdf0d073f8dc278c2f426f5e85c51adf6d46443a1c3589638158022bc8ef98')
+ def check(s,depth=0):
+     if depth>16 or not isinstance(s,dict) or s.get('type') not in ('object','array','string','integer','number','boolean','null'):
+         raise ValueError('unsupported JSON schema type or depth')
