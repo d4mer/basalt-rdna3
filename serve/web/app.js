@@ -62,11 +62,14 @@ function drawHero(live, hist, reqs, best, slots, total) {
   $("#dec-v").title = [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
     cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n");
 
-  // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
-  // few tokens past its cache has no meaningful rate)
-  const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  const pre = livePre ? live.prefill_tok_s_mean : lastPre;
+  // Prefer an active read, then the newest decoding slot's measured prompt.
+  const timedRead = x => num(x.prompt_ms) && x.prompt_ms > 0 && readOf(x) > 0;
+  const activeRead = slots.filter(x => x.is_processing && x.state === "decoding" && timedRead(x))
+    .sort((a,b) => (b.started || 0) - (a.started || 0))[0];
+  const rp = reqs.find(timedRead), lastPre = rp ? readRate(rp) : null;
+  const readingNow = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  const livePre = readingNow || !!activeRead;
+  const pre = readingNow ? live.prefill_tok_s_mean : activeRead ? readRate(activeRead) : lastPre;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
   $("#pre-v").classList.toggle("idle", !livePre);
@@ -74,8 +77,9 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
   html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
   hoverChart($("#pre-chart"), pa);
-  const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
-  const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
+  const promptRow = readingNow ? slots.find(x => x.is_processing && x.state === "prefill") : activeRead || rp || r;
+  const lp = promptRow && num(promptRow.prompt_tokens) ? { tokens: fmt(promptRow.prompt_tokens), seconds: num(promptRow.prompt_ms) ? (promptRow.prompt_ms / 1000).toFixed(2) : null } : null;
+  const hit = promptRow && promptRow.prompt_tokens > 0 && num(promptRow.reused) ? Math.round(promptRow.reused / promptRow.prompt_tokens * 100) : null;
   text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
   $("#pre-v").title = [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
     bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n");
