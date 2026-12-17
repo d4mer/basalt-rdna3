@@ -8,6 +8,28 @@ Basalt provides the server, web interface and model-facing software. This fork c
 
 > **Which branch?** Use [rdna3](https://github.com/d4mer/basalt-rdna3/tree/rdna3) for the AMD implementation. The original NVIDIA instructions and model list describe upstream Basalt, not a compatibility guarantee for this backend.
 
+## Performance on two RX 7900 XTX GPUs
+
+**119.2 tokens/s median generation** on a warm, single-request workload with Qwen3.8-Flash-Next. The figures below come from the AMD deployment, not upstream Basalt's NVIDIA backend.
+
+| Workload | Metric | Median | Observed range |
+| --- | --- | ---: | ---: |
+| 1,785 uncached input tokens | Prompt processing | **709.7 tok/s** | 700.5–711.6 |
+| 192 output tokens | Generation | **119.2 tok/s** | 105.9–121.4 |
+| Single request, including prompt processing | End-to-end time | **4.14 s** | 4.12–4.37 s |
+| Four simultaneous requests, 128 output tokens each | Time until all four finished | **14.06 s** | 14.02–14.27 s |
+
+**Test setup · 17 December 2026.** Linux, 2 × 24 GiB Radeon RX 7900 XTX (gfx1100), 125 GiB usable system RAM. Q4_K_XL weights, 8-bit PLE, INT8 KV, elastic host backing, 262,144-token limit, 24/24 layer split, four slots and MTP. Worker SHA-256 prefix: `450ae82b12f0`.
+
+**Method.** The local API client varied a numeric prefix, repeated a sorting-algorithm sentence 220 times and requested a merge-sort tutorial. Temperature 0, seed 42, thinking disabled. We excluded the first of six sequential requests as warm-up. All six reported zero cached tokens. The four-request result is the median of three batches with 1,785 input tokens per request. Wall time includes client and status calls. Generation rate excludes prompt processing; it is **not** a per-slot rate under load.
+
+### Longer prompts and cache reuse
+
+- **9,080 uncached input tokens:** 829 tok/s prefill, then **91.3 tok/s** over 10,632 generated tokens.
+- **35,018-token synthetic prompt with constrained JSON:** **2,136 tok/s** prefill. Time to first token fell from **16.4 s to 0.3 s** on a follow-up that reused 35,011 tokens.
+
+These are individual observations, not medians. The second prompt was deliberately repetitive to test a KV allocation boundary. Its cached follow-up skipped most of the work; it does not measure uncached prefill speed. No direct speedup over another engine is claimed.
+
 ## Who built what
 
 - **[Original Basalt](https://github.com/jesdga95/basalt)** — [jesdga95](https://github.com/jesdga95) and the Basalt contributors. The HTTP APIs, web application, tokenizer and chat templates, scheduling framework, output parsing and native QSA attention code originate in Basalt. This fork started from [e98ded51a](https://github.com/jesdga95/basalt/tree/e98ded51ac173551e9512fbaabc67fb7473f9b80). The [original README](README.upstream.md) is preserved from that revision, including its support and sponsorship links.
