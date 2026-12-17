@@ -10,14 +10,23 @@ Basalt provides the server, web interface and model-facing software. This fork c
 
 ## Performance on two RX 7900 XTX GPUs
 
-**119.2 tokens/s median generation** on a warm, single-request workload with Qwen3.8-Flash-Next. The figures below come from the AMD deployment, not upstream Basalt's NVIDIA backend.
+**3,916 tok/s peak long-prompt prefill** on the previous fixed-KV build · **119.2 tok/s median generation** on the current elastic-KV build.
 
-| Workload | Metric | Median | Observed range |
-| --- | --- | ---: | ---: |
-| 1,785 uncached input tokens | Prompt processing | **709.7 tok/s** | 700.5–711.6 |
-| 192 output tokens | Generation | **119.2 tok/s** | 105.9–121.4 |
-| Single request, including prompt processing | End-to-end time | **4.14 s** | 4.12–4.37 s |
-| Four simultaneous requests, 128 output tokens each | Time until all four finished | **14.06 s** | 14.02–14.27 s |
+| Qwen3.8-Flash-Next workload | Metric | Result | Host KV build |
+| --- | --- | ---: | --- |
+| 116,913 uncached tokens | Peak observed prefill | **3,916 tok/s** | Fixed |
+| 32,768+ new tokens, 20 requests | Mean prefill | **3,032 tok/s** | Fixed |
+| 35,018 uncached tokens, synthetic JSON test | Single prefill observation | **2,136 tok/s** | Elastic |
+| 1,785 uncached input tokens | Median prefill | **709.7 tok/s** | Elastic |
+| 192 output tokens | Median generation | **119.2 tok/s** | Elastic |
+| Single request, including prompt processing | Median end-to-end time | **4.14 s** | Elastic |
+| Four simultaneous requests, 128 output tokens each | Median time until all four finished | **14.06 s** | Elastic |
+
+These are different workloads, **not a head-to-head comparison**. All results are from this AMD fork, not upstream Basalt's NVIDIA backend.
+
+### Elastic KV benchmark
+
+Warm ranges: 700.5–711.6 tok/s prefill, 105.9–121.4 tok/s generation, 4.12–4.37 s per single request and 14.02–14.27 s per four-request batch.
 
 **Test setup · 17 December 2026.** Linux, 2 × 24 GiB Radeon RX 7900 XTX (gfx1100), 125 GiB usable system RAM. Q4_K_XL weights, 8-bit PLE, INT8 KV, elastic host backing, 262,144-token limit, 24/24 layer split, four slots and MTP. Worker SHA-256 prefix: `450ae82b12f0`.
 
