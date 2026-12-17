@@ -25,6 +25,10 @@ Basalt provides the server, web interface and model-facing software. This fork c
 
 ### Longer prompts and cache reuse
 
+**Long-prompt prefill reached 3,916 tok/s** on a 116,913-token prompt with zero cached tokens. Across 20 logged requests that each processed at least 32,768 new prompt tokens, prefill averaged **3,032 tok/s** (arithmetic mean of per-request rates). These observations come from the preceding four-slot production build with fixed host KV, not the experimental tensor-parallel run. They describe a long-prompt workload, not an average across all requests.
+
+**Current elastic KV build:** the following are examples, not peak rates. Only one request in the initial log sample processed at least 32,768 new tokens, so there is no matched long-prompt comparison yet.
+
 - **9,080 uncached input tokens:** 829 tok/s prefill, then **91.3 tok/s** over 10,632 generated tokens.
 - **35,018-token synthetic prompt with constrained JSON:** **2,136 tok/s** prefill. Time to first token fell from **16.4 s to 0.3 s** on a follow-up that reused 35,011 tokens.
 
