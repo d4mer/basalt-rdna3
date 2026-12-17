@@ -22,6 +22,21 @@ Basalt provides the server, web interface and model-facing software. This fork c
 | Single request, including prompt processing | Median end-to-end time | **4.14 s** | Elastic |
 | Four simultaneous requests, 128 output tokens each | Median time until all four finished | **14.06 s** | Elastic |
 
+### Benchmark system: DeltaHome
+
+| Component | Configuration |
+| --- | --- |
+| GPUs | 2 × AMD Radeon RX 7900 XTX (RDNA 3), 24 GiB VRAM each |
+| Host PCIe links | PCIe 3.0 ×16 on one card and PCIe 3.0 ×8 on the other |
+| CPU | AMD Ryzen Threadripper 2920X, 12 cores / 24 threads |
+| Motherboard | ASUS ROG Zenith Extreme Alpha |
+| System memory | 128 GiB DDR4 (8 × 16 GiB), configured at 2,933 MT/s |
+| Software at verification | Garuda Linux, kernel `7.3.8-zen1-1-zen`, `rocm-gfx110x-bin 10.0.0-2` |
+
+For comparisons, the PCIe widths above are the negotiated links back to the CPU, not the GPUs’ advertised maximum. Host memory and CPU performance also matter because experts that miss the GPU cache can run on the CPU.
+
+### Benchmark notes
+
 These are different workloads, **not a head-to-head comparison**. All results are from this AMD fork, not upstream Basalt's NVIDIA backend.
 
 ### Elastic KV benchmark
