@@ -5,6 +5,7 @@
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -162,6 +163,20 @@ class PreTokenizer(unittest.TestCase):
         self.assertTrue(tk.ignore_merges)
         self.assertEqual(tk._split("1234567"), ["1", "234", "567"])
         self.assertEqual(tk._split("1234"), ["1", "234"])
+
+    def test_real_model_against_llama_cpp(self):
+        oracle = os.environ.get("BASALT_LLAMA_TOKENIZE")
+        models = os.environ.get("BASALT_TOKENIZER_GGUFS")
+        if not oracle or not models:
+            self.skipTest("set BASALT_LLAMA_TOKENIZE and BASALT_TOKENIZER_GGUFS")
+        text = "\n".join(CORPUS + ["HelloWorld 1234567", "123456789012345", "e\u0301 café 中文 مرحبا 👋"])
+        for model in models.split(os.pathsep):
+            with self.subTest(model=model):
+                tk = T.Tokenizer.from_metadata(T._gguf_metadata(model))
+                run = subprocess.run([oracle, "-m", model, "--stdin", "--no-bos", "--no-parse-special",
+                                      "--no-escape", "--ids", "--log-disable"],
+                                     input=text, text=True, capture_output=True, check=True)
+                self.assertEqual(tk.encode(text, parse_special=False), json.loads(run.stdout))
 
     def test_glm4_split(self):
         tk = self.make("glm4")
