@@ -21,6 +21,7 @@ struct Request {
     std::uint32_t max_new = 0;
     std::uint32_t seed = 0xffffffffu;
     std::uint32_t top_k = 0;
+    std::uint32_t reply = 0;
     float temperature = 0.0f;
     float top_p = 1.0f;
     float min_p = 0.0f;
@@ -124,6 +125,7 @@ inline bool parse_gen(const std::string &line, Request &out, std::string &error)
         else if (key == "min_p") ok = float_value(value, parsed.min_p) && parsed.min_p >= 0 && parsed.min_p <= 1;
         else if (key == "top_k") ok = unsigned_value(value, parsed.top_k) && parsed.top_k <= std::numeric_limits<std::int32_t>::max();
         else if (key == "seed") ok = unsigned_value(value, parsed.seed);
+        else if (key == "reply") ok = unsigned_value(value, parsed.reply) && parsed.reply > 0;
         if (!ok) { error = "unsupported or invalid option: " + key; return false; }
     }
     std::size_t begin = 0;
@@ -147,6 +149,7 @@ inline bool parse_gen(const std::string &line, Request &out, std::string &error)
         error = "empty prompt";
         return false;
     }
+    if (parsed.reply > parsed.tokens.size()) { error = "reply boundary outside prompt"; return false; }
     out = std::move(parsed);
     return true;
 }

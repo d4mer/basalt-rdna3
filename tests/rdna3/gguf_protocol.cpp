@@ -10,6 +10,8 @@ int main() {
     assert(r.max_new == 32 && r.tokens.size() == 3 && r.tokens[1] == 42);
     assert(parse_gen("GEN 7 temperature=0.7 top_p=0.9 top_k=40 min_p=0.05 seed=17 1,2", r, error));
     assert(r.max_new == 7 && r.seed == 17 && r.top_k == 40);
+    assert(parse_gen("GEN 7 reply=2 1,2,3", r, error));
+    assert(!parse_gen("GEN 7 reply=4 1,2,3", r, error));
     for (const auto *bad : {"GEN 0 1", "GEN 1 1,", "GEN 1 ,1", "GEN 1 1,,2", "GEN 1 -1",
                             "GEN 1 2147483648", "GEN 1 grammar={} 1", "GEN 1 temperature=nan 1",
                             "GEN 1 temperature=-1 1", "GEN 1 top_p=2 1", "GEN 1 top_k=-2 1",
