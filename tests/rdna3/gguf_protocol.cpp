@@ -18,4 +18,19 @@ int main() {
         assert(!parse_gen(bad, r, error));
         assert(!error.empty());
     }
+    InputQueue queue;
+    queue.push("GEN 3 1,2");
+    queue.push("STOP");
+    InputQueue::Item item;
+    assert(queue.next(item) && item.line == "GEN 3 1,2" && item.cancel->load());
+    queue.finish();
+    queue.push("GEN 3 4,5");
+    assert(queue.next(item) && !item.cancel->load());
+    queue.push("STOP");
+    assert(item.cancel->load());
+    queue.finish();
+    queue.push("QUIT");
+    assert(queue.next(item) && item.line == "QUIT");
+    queue.close();
+    assert(!queue.next(item));
 }

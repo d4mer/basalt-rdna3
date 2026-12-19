@@ -1,9 +1,14 @@
 #pragma once
 
 #include <charconv>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <set>
 #include <string>
@@ -20,6 +25,60 @@ struct Request {
     float top_p = 1.0f;
     float min_p = 0.0f;
     std::vector<std::int32_t> tokens;
+};
+
+class InputQueue {
+public:
+    struct Item {
+        std::string line;
+        std::shared_ptr<std::atomic_bool> cancel;
+    };
+
+    void push(const std::string &line) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (closed_) return;
+        if (line == "STOP") {
+            if (active_) active_->store(true);
+            else if (!queue_.empty()) queue_.back().cancel->store(true);
+            return;
+        }
+        if (line == "QUIT") {
+            if (active_) active_->store(true);
+            queue_.clear();
+        }
+        queue_.push_back({line, std::make_shared<std::atomic_bool>(false)});
+        cv_.notify_one();
+    }
+
+    bool next(Item &out) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return closed_ || !queue_.empty(); });
+        if (queue_.empty()) return false;
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        active_ = out.cancel;
+        return true;
+    }
+
+    void finish() {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_.reset();
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lock(mu_);
+        closed_ = true;
+        if (active_) active_->store(true);
+        for (auto &item : queue_) item.cancel->store(true);
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Item> queue_;
+    std::shared_ptr<std::atomic_bool> active_;
+    bool closed_ = false;
 };
 
 inline bool unsigned_value(std::string_view word, std::uint32_t &out) {

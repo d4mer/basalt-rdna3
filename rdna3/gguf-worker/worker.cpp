@@ -6,6 +6,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt::gguf_worker;
@@ -57,13 +58,23 @@ int main(int argc, char **argv) {
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
     if (!batch) { std::cerr << "batch allocation failed\n"; return 1; }
     context = llama_n_ctx(ctx.get());
-    std::cout << "READY " << context << std::endl;
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line == "QUIT") break;
+    std::cout << "READY " << context << " stop" << std::endl;
+    InputQueue input;
+    std::thread reader([&input] {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            input.push(line);
+            if (line == "QUIT") break;
+        }
+        input.close();
+    });
+    InputQueue::Item item;
+    while (input.next(item)) {
+        struct Finish { InputQueue &input; ~Finish() { input.finish(); } } finish{input};
+        if (item.line == "QUIT") break;
         Request req;
         std::string error;
-        if (!parse_gen(line, req, error)) { std::cout << "ERR " << error << std::endl; continue; }
+        if (!parse_gen(item.line, req, error)) { std::cout << "ERR " << error << std::endl; continue; }
         if (req.tokens.size() + static_cast<std::uint64_t>(req.max_new) > context) {
             std::cout << "ERR context_overflow prompt=" << req.tokens.size() << " max_new=" << req.max_new
                       << " context=" << context << ": request exceeds context" << std::endl; continue;
@@ -74,7 +85,7 @@ int main(int argc, char **argv) {
         llama_memory_clear(llama_get_memory(ctx.get()), false);
         const auto prefill_start = Clock::now();
         bool ok = true;
-        for (std::size_t offset = 0; offset < req.tokens.size();) {
+        for (std::size_t offset = 0; offset < req.tokens.size() && !item.cancel->load();) {
             const auto count = std::min<std::size_t>(512, req.tokens.size() - offset);
             ok = process_tokens(ctx.get(), batch.get(), req.tokens.data() + offset, count, offset,
                                 offset + count == req.tokens.size());
@@ -86,6 +97,10 @@ int main(int argc, char **argv) {
         }
         if (!ok) { std::cout << "ERR prefill failed" << std::endl; continue; }
         const auto prompt_ms = milliseconds(prefill_start);
+        if (item.cancel->load()) {
+            std::cout << "DONE 0 " << req.tokens.size() << ' ' << prompt_ms << " 0 stop" << std::endl;
+            continue;
+        }
         const auto decode_start = Clock::now();
         std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
@@ -102,6 +117,7 @@ int main(int argc, char **argv) {
         std::uint32_t generated = 0;
         bool stopped = false;
         for (; generated < req.max_new;) {
+            if (item.cancel->load()) { stopped = true; break; }
             const llama_token token = llama_sampler_sample(sampler.get(), ctx.get(), -1);
             if (token < 0 || token >= llama_vocab_n_tokens(vocab)) { ok = false; break; }
             if (llama_vocab_is_eog(vocab, token)) { stopped = true; break; }
@@ -116,5 +132,6 @@ int main(int argc, char **argv) {
         std::cout << "DONE " << generated << ' ' << req.tokens.size() << ' ' << prompt_ms << ' '
                   << milliseconds(decode_start) << ' ' << (stopped ? "stop" : "length") << std::endl;
     }
+    reader.join();
     return 0;
 }
