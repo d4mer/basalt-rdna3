@@ -76,6 +76,21 @@ class GGUFServerPipeTest(unittest.TestCase):
                         urlopen(req, timeout=30)
                     self.assertEqual(err.exception.code, 400)
                     err.exception.close()
+                    body["response_format"] = {"type": "json_schema", "json_schema": {
+                        "name": "x", "strict": True, "schema": {"type": "object"}}}
+                    req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), headers)
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(req, timeout=30)
+                    self.assertEqual(err.exception.code, 400)
+                    err.exception.close()
+                    del body["response_format"]
+                    body["tools"] = [{"type": "function", "function": {"name": "f", "strict": True,
+                                      "parameters": {"type": "object", "properties": {}}}}]
+                    req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), headers)
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(req, timeout=30)
+                    self.assertEqual(err.exception.code, 400)
+                    err.exception.close()
                 finally:
                     proc.terminate()
                     proc.wait(timeout=20)
