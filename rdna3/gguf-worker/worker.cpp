@@ -120,7 +120,13 @@ int main(int argc, char **argv) {
             if (item.cancel->load()) { stopped = true; break; }
             const llama_token token = llama_sampler_sample(sampler.get(), ctx.get(), -1);
             if (token < 0 || token >= llama_vocab_n_tokens(vocab)) { ok = false; break; }
-            if (llama_vocab_is_eog(vocab, token)) { stopped = true; break; }
+            if (llama_vocab_is_eog(vocab, token)) {
+                // The server identifies end-of-turn by token id before it renders output.
+                std::cout << "T " << token << std::endl;
+                ++generated;
+                stopped = true;
+                break;
+            }
             std::cout << "T " << token << std::endl;
             ++generated;
             if (generated == req.max_new) break;

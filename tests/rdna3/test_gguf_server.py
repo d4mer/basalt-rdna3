@@ -22,9 +22,9 @@ class GGUFServerPipeTest(unittest.TestCase):
         root = Path(root)
         models = [
             ("muse", root / "muse-glimmer/Muse-Glimmer-1.5-30B-Q8_0.gguf", root / "muse-glimmer/tokenizer",
-             " to=user<|message|>Hello"),
+             " to=user<|message|>Hello<|eot|>"),
             ("nemo", root / "nemochonk/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
-             root / "nemochonk/tokenizer", "[THINK]private[/THINK]Hello"),
+             root / "nemochonk/tokenizer", "[THINK]private[/THINK]Hello</s>"),
         ]
         for alias, model, tokenizer, reply in models:
             with self.subTest(model=alias), tempfile.TemporaryDirectory() as tmp:
@@ -70,6 +70,7 @@ class GGUFServerPipeTest(unittest.TestCase):
                     with urlopen(req, timeout=30) as r:
                         result = json.load(r)
                     self.assertEqual(result["choices"][0]["message"]["content"], "Hello")
+                    self.assertEqual(result["choices"][0]["finish_reason"], "stop")
                     body["response_format"] = {"type": "json_object"}
                     req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), headers)
                     with self.assertRaises(HTTPError) as err:
