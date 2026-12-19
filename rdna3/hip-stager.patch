@@ -1,0 +1,27 @@
+--- a/src/prefill/prefill.cpp
++++ b/src/prefill/prefill.cpp
+@@ -2131,6 +2131,24 @@
+         if (files && !stv) {
+             const char* ev = std::getenv("STRATA_STAGER_SSD");   // 1 / 0: force the profile (A/B, support)
+             if (ev != nullptr && ev[0] != '\0') files = ev[0] != '0';
++#if defined(STRATA_USE_HIP)
++            // Split GGUF: cached_share samples only transient blobs. GPU hits don't
++            // need staging, and stable RAM copies aren't in that sample at all.
++            // Keep the SSD policy for cold stages and honor explicit overrides.
++            else if (m.host_res && m.cache && (stage_lb_ > 0 || stage_le_ < g.n_layers)) {
++                int64_t host = 0, cold = 0;
++                for (int64_t l = stage_lb_; l < stage_le_; ++l)
++                    for (int64_t e = 0; e < g.n_expert; ++e) {
++                        if (m.host_res[(size_t) l * g.n_expert + e] >= 0) continue;
++                        ++host;
++                        cold += src->transient(l, e);
++                    }
++                if (host > 0 && cold * 10 <= host) files = false;
++                else if (src->cached_share(256) >= 0.9) files = false;
++                std::fprintf(stderr, "prefill: HIP stager device %d: %lld/%lld host experts transient, %s profile\n",
++                             m.device, (long long) cold, (long long) host, files ? "SSD" : "RAM");
++            }
++#endif
+             else if (const double warm = src->cached_share(256); warm >= 0.9) {
+                 files = false;
+                 std::fprintf(stderr, "prefill: the GGUF experts are %.0f%% in the page cache; the stager takes the RAM profile\n", warm * 100.0);
