@@ -1,8 +1,14 @@
 import unittest
+import os
+import sys
+from pathlib import Path
 
 from serve.models import dialect_for
 from serve.models.nemochonk import NemoChonkParser, MARKS
 from serve.service_core import ServiceCore
+from serve.util.text import Detokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 
 TOOLS = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
@@ -21,6 +27,27 @@ def run(text, width, tools=TOOLS, controls=True):
 
 
 class NemoChonkDialectTest(unittest.TestCase):
+    def test_real_control_token_ids_when_available(self):
+        root = os.environ.get("BASALT_NEMO_TOKENIZER")
+        if not root:
+            self.skipTest("set BASALT_NEMO_TOKENIZER to extracted tokenizer directory")
+        from serve.server import tokenizer_of
+        files = {p.name: p.read_bytes() for p in Path(root).iterdir() if p.is_file()}
+        service = object.__new__(ServiceCore)
+        service._tok, service._marks, service._literals = tokenizer_of(files), None, None
+        service.dialect = dialect_for("nemochonk")
+        for token, mark in MARKS.items():
+            token_id = service.tok.encode(token, parse_special=True)
+            self.assertEqual(len(token_id), 1)
+            self.assertEqual(Detokenizer(service.tok, service.marks).push(token_id[0]), mark)
+        raw = '[TOOL_CALLS]weather[ARGS]{"city":"Madrid"}'
+        detok = Detokenizer(service.tok, service.marks)
+        plain = "".join(detok.push(t) for t in service.tok.encode(raw, parse_special=False))
+        parser = NemoChonkParser(tools=TOOLS)
+        events = parser.feed(plain) + parser.finish()
+        self.assertFalse([e for e in events if e.kind == "tool_call"])
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), raw)
+
     def test_control_marks_are_dialect_specific(self):
         class FakeTokenizer:
             control_tokens = list(MARKS)
