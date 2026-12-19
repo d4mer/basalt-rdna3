@@ -228,7 +228,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 or a.idle_sleep or a.gpu_mode or a.gpu_share or a.gpu):
             raise ModelError("RDNA3: use --vision cpu or off, set engine flags in args and cards via ROCR_VISIBLE_DEVICES")
         try:
-            return model_config(a.model, a.engine_bin, a.alias, a.vision, a.vision_exe)
+            cfg = model_config(a.model, a.engine_bin, a.alias, a.vision, a.vision_exe)
+            if cfg.get("experimental_gguf") and a.grammar:
+                raise ValueError("experimental GGUF worker has no grammar; use --no-grammar")
+            return cfg
         except (ValueError, OSError) as exc:
             raise ModelError(f"{a.model}: {exc}") from None
     cfg = {}                                            # what the model file implies
@@ -459,6 +462,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
+    svc.experimental_gguf = bool(cfg.get("experimental_gguf"))
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0

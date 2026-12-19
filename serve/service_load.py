@@ -287,12 +287,18 @@ class ServiceLoad:
 
     def require_grammar(self, response_format) -> None:
         """A JSON response format the engine would not enforce is refused rather than silently served as free text."""
+        if (getattr(self, "experimental_gguf", False) and isinstance(response_format, dict)
+                and response_format.get("type") in ("json_schema", "json_object")):
+            raise ValueError("experimental GGUF worker does not support structured output")
         if unenforced(self.grammar, response_format):
             raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
                              "on this server; start it without --no-grammar, or send strict: true")
 
     def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
         """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
+        if (getattr(self, "experimental_gguf", False)
+                and grammar_spec(False, tools, tool_choice, raw_tools, response_format) is not None):
+            raise ValueError("experimental GGUF worker cannot enforce strict tool or schema requests")
         if not self.grammar_engine:
             return None
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)

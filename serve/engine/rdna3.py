@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import re
 
 from serve.engine.modelfile import TOKENIZER_SECTIONS
 from serve.engine.process import ProcessEngine
@@ -20,6 +21,8 @@ class HipEngine(ProcessEngine):
 def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     profile = Path(path).resolve()
     obj = json.loads(profile.read_text(encoding="utf-8"))
+    if isinstance(obj, dict) and obj.get("backend") == "gguf":
+        return gguf_config(profile, obj, engine_bin, alias, vision)
     if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights", "maya_bin"}:
         raise ValueError("expected an RDNA3 profile with args and optional sampling, env, weights and projector")
     args = obj.get("args")
@@ -106,6 +109,68 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     return dict(hip_views=views, vision=encoder, engine_bin=os.path.abspath(engine_bin), args=args, cwd=str(profile.parent),
                 model_name=alias or "qwen3.8-flash-next", arch="qwen4exp", gpu_smi=[0, 1],
                 tokenizer=files, sampling=sampling, hip_env=env, items=[], start_lines=[])
+
+
+def gguf_config(profile, obj, engine_bin, alias, vision):
+    """Explicit experimental text-only GGUF worker; unsupported features are refused."""
+    from tools.gguf_reader import GGUFFile
+
+    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling"} or vision != "off":
+        raise ValueError("experimental GGUF profiles support text only and no extra profile options")
+    if not isinstance(engine_bin, str) or not Path(engine_bin).is_file() or not os.access(engine_bin, os.X_OK):
+        raise ValueError("expected an executable --engine-bin")
+    if not all(isinstance(obj.get(k), str) and obj[k] for k in ("weights", "tokenizer")):
+        raise ValueError("GGUF profiles require weights and tokenizer paths")
+    weights = (profile.parent / obj["weights"]).resolve()
+    if not weights.is_file():
+        raise ValueError("missing GGUF weights")
+    args = obj.get("args")
+    if not isinstance(args, list) or not all(isinstance(v, str) and v for v in args) or len(args) != 4:
+        raise ValueError("GGUF args require --max-context and --gpu-layers")
+    opts = dict(zip(args[::2], args[1::2]))
+    if (len(opts) != 2 or set(opts) != {"--max-context", "--gpu-layers"}
+            or not all(v.isdigit() for v in opts.values()) or not 1 <= int(opts["--max-context"]) <= 1048576
+            or int(opts["--gpu-layers"]) > 10000):
+        raise ValueError("invalid or unsupported GGUF worker options")
+    meta = GGUFFile(weights).metadata
+    arch = meta.get("general.architecture")
+    pre = {"muse-glimmer": "llama4", "nemochonk": "tekken-num3"}.get(arch)
+    if pre is None or meta.get("tokenizer.ggml.pre") != pre:
+        raise ValueError("unsupported GGUF architecture or tokenizer")
+    trained = meta.get(arch + ".context_length")
+    if isinstance(trained, int) and int(opts["--max-context"]) > trained:
+        raise ValueError("requested context exceeds model context")
+    splits = meta.get("split.count", 1)
+    if not isinstance(splits, int) or not 1 <= splits <= 99999 or meta.get("split.no", 0) != 0:
+        raise ValueError("expected the first GGUF shard")
+    if splits > 1:
+        match = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", weights.name)
+        if not match or int(match.group(2)) != splits or any(
+                not (weights.parent / f"{match.group(1)}-{i:05d}-of-{splits:05d}.gguf").is_file()
+                for i in range(1, splits + 1)):
+            raise ValueError("missing or incorrectly named GGUF shard")
+    tok = (profile.parent / obj["tokenizer"]).resolve()
+    required = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
+    files = {name: (tok / name).read_bytes() for name in required}
+    config = json.loads(files["tokenizer.json"])
+    vocab = json.loads(files["vocab.json"])
+    types = json.loads(files["token_type.json"])
+    tokens = meta.get("tokenizer.ggml.tokens")
+    merges = meta.get("tokenizer.ggml.merges")
+    if (not isinstance(tokens, list) or not isinstance(merges, list) or not isinstance(vocab, dict)
+            or config.get("pre") != pre or config.get("vocab_size") != len(tokens) or len(vocab) != len(tokens)
+            or any(vocab.get(t) != i for i, t in enumerate(tokens))
+            or types != meta.get("tokenizer.ggml.token_type")
+            or files["merges.txt"].decode("utf-8").splitlines() != merges
+            or files["chat_template.jinja"].decode("utf-8") != meta.get("tokenizer.chat_template")):
+        raise ValueError("tokenizer assets do not match GGUF metadata")
+    sampling = obj.get("sampling", {})
+    if not isinstance(sampling, dict) or set(sampling) - {"temperature", "top_p", "top_k", "min_p", "seed"}:
+        raise ValueError("unsupported GGUF sampling defaults")
+    return dict(hip_views=None, vision=None, engine_bin=os.path.abspath(engine_bin),
+                args=["--model", str(weights), *args], cwd=str(profile.parent),
+                model_name=alias or weights.stem, arch=arch, gpu_smi=[0, 1], tokenizer=files,
+                sampling=sampling, hip_env={}, items=[], start_lines=[], experimental_gguf=True)
 
 
 def maya_config(profile, obj, alias, vision):
