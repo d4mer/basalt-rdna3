@@ -125,17 +125,30 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
     if not weights.is_file():
         raise ValueError("missing GGUF weights")
     args = obj.get("args")
-    if not isinstance(args, list) or not all(isinstance(v, str) and v for v in args) or len(args) != 4:
-        raise ValueError("GGUF args require --max-context and --gpu-layers")
+    numeric = {"--max-context": (1, 1048576), "--gpu-layers": (0, 10000), "--lookup-draft": (0, 16),
+               "--draft-gpu-layers": (0, 10000), "--spec-draft-n-max": (1, 32)}
+    if not isinstance(args, list) or not all(isinstance(v, str) and v and "\0" not in v for v in args) or len(args) % 2:
+        raise ValueError("GGUF args must be flag-and-value pairs")
     opts = dict(zip(args[::2], args[1::2]))
-    if (len(opts) != 2 or set(opts) != {"--max-context", "--gpu-layers"}
-            or not all(v.isdigit() for v in opts.values()) or not 1 <= int(opts["--max-context"]) <= 1048576
-            or int(opts["--gpu-layers"]) > 10000):
-        raise ValueError("invalid or unsupported GGUF worker options")
+    if len(opts) != len(args) // 2:
+        raise ValueError("duplicate GGUF worker options")
+    if not {"--max-context", "--gpu-layers"} <= set(opts):
+        raise ValueError("GGUF args require --max-context and --gpu-layers")
+    for flag, value in opts.items():
+        if flag == "--draft-model":
+            if value.startswith("-") or not (profile.parent / value).is_file():
+                raise ValueError("--draft-model must be an existing draft model file")
+        elif flag in numeric:
+            if not value.isdigit() or not numeric[flag][0] <= int(value) <= numeric[flag][1]:
+                raise ValueError("invalid or unsupported GGUF worker options")
+        else:
+            raise ValueError("invalid or unsupported GGUF worker options")
+    if "--draft-model" in opts and "--lookup-draft" in opts:
+        raise ValueError("--lookup-draft and --draft-model cannot be combined")
     meta = GGUFFile(weights).metadata
     arch = meta.get("general.architecture")
-    pre = {"muse-glimmer": "llama4", "nemochonk": "tekken-num3"}.get(arch)
-    if pre is None or meta.get("tokenizer.ggml.pre") != pre:
+    pres = {"muse-glimmer": {"llama4", "inkling2"}, "nemochonk": {"tekken-num3"}}.get(arch)
+    if pres is None or meta.get("tokenizer.ggml.pre") not in pres:
         raise ValueError("unsupported GGUF architecture or tokenizer")
     trained = meta.get(arch + ".context_length")
     if isinstance(trained, int) and int(opts["--max-context"]) > trained:
@@ -158,7 +171,7 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
     tokens = meta.get("tokenizer.ggml.tokens")
     merges = meta.get("tokenizer.ggml.merges")
     if (not isinstance(tokens, list) or not isinstance(merges, list) or not isinstance(vocab, dict)
-            or config.get("pre") != pre or config.get("vocab_size") != len(tokens) or len(vocab) != len(tokens)
+            or config.get("pre") not in pres or config.get("vocab_size") != len(tokens) or len(vocab) != len(tokens)
             or any(vocab.get(t) != i for i, t in enumerate(tokens))
             or types != meta.get("tokenizer.ggml.token_type")
             or files["merges.txt"].decode("utf-8").splitlines() != merges

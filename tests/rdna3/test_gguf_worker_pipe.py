@@ -57,5 +57,97 @@ def main(executable):
             p.wait(timeout=5)
 
 
+def speculative(executable):
+    p = subprocess.Popen([executable, "--model", "fake", "--lookup-draft", "4"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        assert read_line(p) == "READY 4096 stop"
+        send(p, "GEN 12 temperature=0.7 seed=42 reply=3 9,7,7,7,7,7,7,7")
+        assert read_line(p).startswith("PP 8 8 ")
+        tokens = []
+        while True:
+            line = read_line(p)
+            if line.startswith("T "):
+                tokens.append(int(line.split()[1]))
+            elif line.startswith("DONE "):
+                break
+            else:
+                raise AssertionError(line)
+        assert tokens == [7] * 12, tokens
+        send(p, "QUIT")
+        assert p.wait(timeout=5) == 0
+        stats = p.stderr.read().decode()
+        assert "lookup proposed=" in stats and "accepted=0" not in stats, stats
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=5)
+
+
+def tokens_until_done(p):
+    tokens = []
+    while True:
+        line = read_line(p)
+        if line.startswith("T "):
+            tokens.append(int(line.split()[1]))
+        elif line.startswith("DONE "):
+            return tokens, line
+        else:
+            raise AssertionError(line)
+
+
+def dflash(executable):
+    # full acceptance: the fake sampler agrees with every drafted token
+    p = subprocess.Popen([executable, "--model", "fake", "--draft-model", "dflash.gguf", "--spec-draft-n-max", "3"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        assert read_line(p) == "READY 4096 stop"
+        send(p, "GEN 10 9,7")
+        assert read_line(p).startswith("PP 2 2 ")
+        tokens, done = tokens_until_done(p)
+        assert tokens == [7] * 10, tokens
+        assert done.split()[1] == "10" and done.endswith("length"), done
+        send(p, "QUIT")
+        assert p.wait(timeout=5) == 0
+        stats = p.stderr.read().decode()
+        assert "spec proposed=7 accepted=7" in stats, stats
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=5)
+
+    # partial acceptance: a mismatched draft token ends the batch and an
+    # end-of-turn token in the accepted run stops generation
+    p = subprocess.Popen([executable, "--model", "fake", "--draft-model", "dflash.gguf", "--spec-draft-n-max", "3"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        assert read_line(p) == "READY 4096 stop"
+        send(p, "GEN 10 5,6,7")
+        assert read_line(p).startswith("PP 3 3 ")
+        tokens, done = tokens_until_done(p)
+        assert tokens == [7, 2], tokens
+        assert done.endswith(" stop"), done
+        send(p, "QUIT")
+        assert p.wait(timeout=5) == 0
+        stats = p.stderr.read().decode()
+        assert "spec proposed=3 accepted=1" in stats, stats
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=5)
+
+    # refusal paths: unusable draft model, and lookup+draft combination
+    p = subprocess.Popen([executable, "--model", "fake", "--draft-model", "missing.gguf"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    assert p.wait(timeout=5) == 1
+    assert b"speculative decoding unavailable" in p.stderr.read()
+    p = subprocess.Popen([executable, "--model", "fake", "--draft-model", "d", "--lookup-draft", "4"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    assert p.wait(timeout=5) == 2
+    assert b"cannot be combined" in p.stderr.read()
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
+    speculative(sys.argv[1])
+    dflash(sys.argv[1])

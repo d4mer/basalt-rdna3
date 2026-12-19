@@ -22,6 +22,7 @@ llama_context *llama_init_from_model(llama_model *, llama_context_params) { retu
 void llama_free(llama_context *c) { delete c; }
 uint32_t llama_n_ctx(const llama_context *) { return 4096; }
 llama_memory_t llama_get_memory(const llama_context *c) { return reinterpret_cast<llama_memory_t>(const_cast<llama_context *>(c)); }
+bool llama_memory_seq_rm(llama_memory_t, llama_seq_id, llama_pos, llama_pos) { return true; }
 void llama_memory_clear(llama_memory_t mem, bool) { *reinterpret_cast<llama_context *>(mem) = {}; }
 const llama_vocab *llama_model_get_vocab(const llama_model *m) { return &m->vocab; }
 int32_t llama_vocab_n_tokens(const llama_vocab *) { return 128; }
