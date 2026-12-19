@@ -14,5 +14,11 @@ target_include_directories(basalt-gguf-worker PRIVATE "${LLAMA_ROOT}/include" "$
 target_link_libraries(basalt-gguf-worker PRIVATE "${LLAMA_LIBRARY}" Threads::Threads)
 add_executable(gguf-protocol-test ../../tests/rdna3/gguf_protocol.cpp)
 target_link_libraries(gguf-protocol-test PRIVATE Threads::Threads)
+add_executable(gguf-worker-fake worker.cpp ../../tests/rdna3/fake_llama.cpp)
+target_include_directories(gguf-worker-fake PRIVATE "${LLAMA_ROOT}/include" "${LLAMA_ROOT}/ggml/include")
+target_link_libraries(gguf-worker-fake PRIVATE Threads::Threads)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 enable_testing()
 add_test(NAME gguf-protocol COMMAND gguf-protocol-test)
+add_test(NAME gguf-worker-pipe COMMAND "${Python3_EXECUTABLE}"
+         "${CMAKE_CURRENT_LIST_DIR}/../../tests/rdna3/test_gguf_worker_pipe.py" "$<TARGET_FILE:gguf-worker-fake>")
