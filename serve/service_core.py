@@ -312,6 +312,7 @@ class ServiceCore:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
+                 rdna3_grammar: bool = False,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
@@ -323,6 +324,7 @@ class ServiceCore:
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
+        self.rdna3_grammar = rdna3_grammar            # the RDNA3 native engine: only the pinned binary's subset is enforceable
         self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
         # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)

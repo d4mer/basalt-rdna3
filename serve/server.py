@@ -489,7 +489,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
-        has_grammar = known is not None and "--grammar" in known
+        if a.rdna3:
+            from serve.delta_guard import capable    # the RDNA3 native engine enforces only the pinned binary's subset
+            has_grammar = capable(cfg)
+        else:
+            has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
@@ -545,7 +549,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
-                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
+                  grammar_engine=bool(a.mock_engine or has_grammar), rdna3_grammar=bool(a.rdna3), dialect=dialect,
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.experimental_gguf = bool(cfg.get("experimental_gguf"))

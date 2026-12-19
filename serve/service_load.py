@@ -314,6 +314,9 @@ class ServiceLoad:
             raise ValueError("experimental GGUF worker cannot enforce strict tool or schema requests")
         if not self.grammar_engine:
             return None
+        if getattr(self, "rdna3_grammar", False):        # the pinned RDNA3 engine: refuse what its grammar cannot hold
+            from serve.delta_guard import guard
+            return guard(self.grammar_engine, tools, raw_tools, response_format)
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
 
     def load(self):

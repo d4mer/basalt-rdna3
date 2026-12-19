@@ -144,7 +144,7 @@ class EngineBatch:
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
                     # a continuous engine runs every request in a slot (a lone one's window is the solo window)
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
+                    alone = " grammar=" not in keys and not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
@@ -467,7 +467,7 @@ class EngineBatch:
                                 continue
                             yield t
                         if not going_solo and not stop_sent and not cancel.is_set() and \
-                                self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
+                                " grammar=" not in keys and self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
