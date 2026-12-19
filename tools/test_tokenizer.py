@@ -152,6 +152,17 @@ class PreTokenizer(unittest.TestCase):
         tokens, merges, types = synthetic(CORPUS)
         return T.Tokenizer(tokens, merges, types, pre=pre)
 
+    def test_llama4_uses_gpt4o_split_without_ignore_merges(self):
+        tk = self.make("llama4")
+        self.assertFalse(tk.ignore_merges)
+        self.assertEqual(tk._split("HelloWorld 1234567"), ["Hello", "World", " ", "123", "456", "7"])
+
+    def test_tekken_num3_uses_right_aligned_digits_and_ignore_merges(self):
+        tk = self.make("tekken-num3")
+        self.assertTrue(tk.ignore_merges)
+        self.assertEqual(tk._split("1234567"), ["1", "234", "567"])
+        self.assertEqual(tk._split("1234"), ["1", "234"])
+
     def test_glm4_split(self):
         tk = self.make("glm4")
         self.assertTrue(tk.ignore_merges)                                     # llama.cpp gives CHATGLM4 ignore_merges
