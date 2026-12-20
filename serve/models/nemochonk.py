@@ -82,6 +82,17 @@ class NemoChonkParser:
         return self.feed("", final=True)
 
 
+class _NemoChatTemplate(frontend.ChatTemplate):
+    """Serve hands templates bare tool objects; NemoChonk's published template reads the OpenAI shape
+    (`tool.function`), so the offered tools go back into their wrapper at this dialect's boundary only."""
+
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        if tools:
+            tools = [t if isinstance(t, dict) and "function" in t else {"type": "function", "function": t}
+                     for t in tools]
+        return super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+
+
 class NemoChonk(Dialect):
     name = "nemochonk"
     stop_texts = ("</s>",)
@@ -107,7 +118,7 @@ class NemoChonk(Dialect):
         return out
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return _NemoChatTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return NemoChonkParser(thinking, tools, stream_tools)

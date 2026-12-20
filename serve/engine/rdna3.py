@@ -23,6 +23,8 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
     obj = json.loads(profile.read_text(encoding="utf-8"))
     if isinstance(obj, dict) and obj.get("backend") == "gguf":
         return gguf_config(profile, obj, engine_bin, alias, vision)
+    if isinstance(obj, dict) and obj.get("backend") == "nemochonk":
+        return nemochonk_config(profile, obj, engine_bin, alias, vision)
     if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights", "maya_bin"}:
         raise ValueError("expected an RDNA3 profile with args and optional sampling, env, weights and projector")
     args = obj.get("args")
@@ -111,6 +113,39 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
                 tokenizer=files, sampling=sampling, hip_env=env, items=[], start_lines=[])
 
 
+def _gguf_shards(weights, meta):
+    """The first-shard and sibling-shard layout of a (possibly split) GGUF, from its metadata."""
+    splits = meta.get("split.count", 1)
+    if not isinstance(splits, int) or not 1 <= splits <= 99999 or meta.get("split.no", 0) != 0:
+        raise ValueError("expected the first GGUF shard")
+    if splits > 1:
+        match = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", weights.name)
+        if not match or int(match.group(2)) != splits or any(
+                not (weights.parent / f"{match.group(1)}-{i:05d}-of-{splits:05d}.gguf").is_file()
+                for i in range(1, splits + 1)):
+            raise ValueError("missing or incorrectly named GGUF shard")
+
+
+def _gguf_tokenizer(tok, meta, pres):
+    """The HF tokenizer assets, verified against the GGUF's own metadata."""
+    tok = Path(tok).resolve()
+    required = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
+    files = {name: (tok / name).read_bytes() for name in required}
+    config = json.loads(files["tokenizer.json"])
+    vocab = json.loads(files["vocab.json"])
+    types = json.loads(files["token_type.json"])
+    tokens = meta.get("tokenizer.ggml.tokens")
+    merges = meta.get("tokenizer.ggml.merges")
+    if (not isinstance(tokens, list) or not isinstance(merges, list) or not isinstance(vocab, dict)
+            or config.get("pre") not in pres or config.get("vocab_size") != len(tokens) or len(vocab) != len(tokens)
+            or any(vocab.get(t) != i for i, t in enumerate(tokens))
+            or types != meta.get("tokenizer.ggml.token_type")
+            or files["merges.txt"].decode("utf-8").splitlines() != merges
+            or files["chat_template.jinja"].decode("utf-8") != meta.get("tokenizer.chat_template")):
+        raise ValueError("tokenizer assets do not match GGUF metadata")
+    return files
+
+
 def gguf_config(profile, obj, engine_bin, alias, vision):
     """Explicit experimental text-only GGUF worker; unsupported features are refused."""
     from tools.gguf_reader import GGUFFile
@@ -156,36 +191,84 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
     trained = meta.get(arch + ".context_length")
     if isinstance(trained, int) and int(opts["--max-context"]) > trained:
         raise ValueError("requested context exceeds model context")
-    splits = meta.get("split.count", 1)
-    if not isinstance(splits, int) or not 1 <= splits <= 99999 or meta.get("split.no", 0) != 0:
-        raise ValueError("expected the first GGUF shard")
-    if splits > 1:
-        match = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", weights.name)
-        if not match or int(match.group(2)) != splits or any(
-                not (weights.parent / f"{match.group(1)}-{i:05d}-of-{splits:05d}.gguf").is_file()
-                for i in range(1, splits + 1)):
-            raise ValueError("missing or incorrectly named GGUF shard")
-    tok = (profile.parent / obj["tokenizer"]).resolve()
-    required = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
-    files = {name: (tok / name).read_bytes() for name in required}
-    config = json.loads(files["tokenizer.json"])
-    vocab = json.loads(files["vocab.json"])
-    types = json.loads(files["token_type.json"])
-    tokens = meta.get("tokenizer.ggml.tokens")
-    merges = meta.get("tokenizer.ggml.merges")
-    if (not isinstance(tokens, list) or not isinstance(merges, list) or not isinstance(vocab, dict)
-            or config.get("pre") not in pres or config.get("vocab_size") != len(tokens) or len(vocab) != len(tokens)
-            or any(vocab.get(t) != i for i, t in enumerate(tokens))
-            or types != meta.get("tokenizer.ggml.token_type")
-            or files["merges.txt"].decode("utf-8").splitlines() != merges
-            or files["chat_template.jinja"].decode("utf-8") != meta.get("tokenizer.chat_template")):
-        raise ValueError("tokenizer assets do not match GGUF metadata")
+    _gguf_shards(weights, meta)
+    files = _gguf_tokenizer(profile.parent / obj["tokenizer"], meta, pres)
     sampling = obj.get("sampling", {})
     if not isinstance(sampling, dict) or set(sampling) - {"temperature", "top_p", "top_k", "min_p", "seed"}:
         raise ValueError("unsupported GGUF sampling defaults")
     return dict(hip_views=None, vision=None, engine_bin=os.path.abspath(engine_bin),
                 args=["--model", str(weights), *args], cwd=str(profile.parent),
                 model_name=alias or weights.stem, arch=arch, gpu_smi=[0, 1], tokenizer=files,
+                sampling=sampling, hip_env={}, items=[], start_lines=[], experimental_gguf=True)
+
+
+NC_NUMERIC = {"--ctx": (1, 1048576), "--chunk": (64, 8192), "--promote": (0, 4096), "--elastic": (0, 1),
+              "--kv-init": (1, 1048576), "--lookup": (0, 16), "--cpu-threads": (1, 512), "--gpus": (1, 8),
+              "--mtp": (0, 1), "--mtp-depth": (1, 5), "--mtp-adaptive": (0, 1), "--mtp-sample": (0, 1),
+              "--cuda-graph": (0, 1)}
+NC_FLOAT = {"--vram-experts-gb", "--vram-reserve-gb"}
+NC_KV = {"bf16", "q8_0", "q4_0"}
+NC_PATH = {"--mtp-gguf": "file", "--mtp-dir": "dir", "--mmproj": "file"}
+
+
+def nemochonk_config(profile, obj, engine_bin, alias, vision):
+    """strata-nemochonk: the native NemoChonk engine behind the same --serve line protocol, loading GGUF weights
+    directly (the engine's own Tekken tokenizer; the HF assets stay serve's copy for counting and refusal)."""
+    from tools.gguf_reader import GGUFFile
+
+    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling"} or vision != "off":
+        raise ValueError("nemochonk profiles support text only and no extra profile options")
+    if not isinstance(engine_bin, str) or not Path(engine_bin).is_file() or not os.access(engine_bin, os.X_OK):
+        raise ValueError("expected an executable --engine-bin")
+    if not all(isinstance(obj.get(k), str) and obj[k] for k in ("weights", "tokenizer")):
+        raise ValueError("nemochonk profiles require weights and tokenizer paths")
+    weights = (profile.parent / obj["weights"]).resolve()
+    if not weights.is_file():
+        raise ValueError("missing GGUF weights")
+    meta = GGUFFile(weights).metadata
+    if meta.get("general.architecture") != "nemochonk":
+        raise ValueError("nemochonk profiles require nemochonk GGUF weights")
+    if meta.get("tokenizer.ggml.pre") != "tekken-num3":
+        raise ValueError("unsupported nemochonk tokenizer")
+    _gguf_shards(weights, meta)
+    args = obj.get("args")
+    if not isinstance(args, list) or not all(isinstance(v, str) and v and "\0" not in v for v in args) or len(args) % 2:
+        raise ValueError("nemochonk args must be flag-and-value pairs")
+    opts = dict(zip(args[::2], args[1::2]))
+    if len(opts) != len(args) // 2 or "--ctx" not in opts:
+        raise ValueError("nemochonk args must be unique and carry --ctx")
+    for flag, value in opts.items():
+        if flag in NC_NUMERIC:
+            if not value.isdigit() or not NC_NUMERIC[flag][0] <= int(value) <= NC_NUMERIC[flag][1]:
+                raise ValueError("invalid or unsupported nemochonk engine option")
+        elif flag in NC_FLOAT:
+            if not re.fullmatch(r"\d+(\.\d+)?", value):
+                raise ValueError("invalid or unsupported nemochonk engine option")
+        elif flag == "--kv":
+            if value not in NC_KV:
+                raise ValueError("--kv must be bf16, q8_0 or q4_0")
+        elif flag == "--gpu-ids":
+            if not re.fullmatch(r"\d+(,\d+)*", value):
+                raise ValueError("--gpu-ids must be comma-separated device numbers")
+        elif flag in NC_PATH:
+            target = profile.parent / value
+            if value.startswith("-") or (NC_PATH[flag] == "file" and not target.is_file()) \
+                    or (NC_PATH[flag] == "dir" and not target.is_dir()):
+                raise ValueError(f"{flag} must be an existing path")
+            opts[flag] = str(target.resolve())
+        else:
+            raise ValueError("invalid or unsupported nemochonk engine option")
+    trained = meta.get("nemochonk.context_length")
+    if isinstance(trained, int) and int(opts["--ctx"]) > trained:
+        raise ValueError("requested context exceeds model context")
+    files = _gguf_tokenizer(profile.parent / obj["tokenizer"], meta, {"tekken-num3"})
+    sampling = obj.get("sampling", {})
+    if not isinstance(sampling, dict) or set(sampling) - {"temperature", "top_p", "top_k", "min_p", "seed"}:
+        raise ValueError("unsupported nemochonk sampling defaults")
+    flat = [item for flag, value in opts.items() for item in (flag, value)]
+    return dict(hip_views=None, vision=None, engine_bin=os.path.abspath(engine_bin),
+                args=["--model", str(weights), *flat], cwd=str(profile.parent),
+                model_name=alias or "nemochonk-nano-95b", arch="nemochonk", gpu_smi=[0, 1], tokenizer=files,
                 sampling=sampling, hip_env={}, items=[], start_lines=[], experimental_gguf=True)
 
 
