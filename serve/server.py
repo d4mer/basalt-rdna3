@@ -296,8 +296,6 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             raise ModelError("RDNA3: use --vision cpu or off, set engine flags in args and cards via ROCR_VISIBLE_DEVICES")
         try:
             cfg = model_config(a.model, a.engine_bin, a.alias, a.vision, a.vision_exe)
-            if cfg.get("experimental_gguf") and a.grammar:
-                raise ValueError("experimental GGUF worker has no grammar; use --no-grammar")
             return cfg
         except (ValueError, OSError) as exc:
             raise ModelError(f"{a.model}: {exc}") from None

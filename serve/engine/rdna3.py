@@ -146,14 +146,21 @@ def _gguf_tokenizer(tok, meta, pres):
     return files
 
 
+def _profile_engine(obj, engine_bin):
+    """A profile's own engine binary (the maya_bin convention): wins over the server's --engine-bin, absolute and executable."""
+    exe = obj.get("engine_bin", engine_bin)
+    if not isinstance(exe, str) or not Path(exe).is_file() or not os.access(exe, os.X_OK):
+        raise ValueError("expected an executable --engine-bin")
+    return exe
+
+
 def gguf_config(profile, obj, engine_bin, alias, vision):
     """Explicit experimental text-only GGUF worker; unsupported features are refused."""
     from tools.gguf_reader import GGUFFile
 
-    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling"} or vision != "off":
+    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling", "engine_bin"} or vision != "off":
         raise ValueError("experimental GGUF profiles support text only and no extra profile options")
-    if not isinstance(engine_bin, str) or not Path(engine_bin).is_file() or not os.access(engine_bin, os.X_OK):
-        raise ValueError("expected an executable --engine-bin")
+    engine_bin = _profile_engine(obj, engine_bin)
     if not all(isinstance(obj.get(k), str) and obj[k] for k in ("weights", "tokenizer")):
         raise ValueError("GGUF profiles require weights and tokenizer paths")
     weights = (profile.parent / obj["weights"]).resolve()
@@ -217,10 +224,9 @@ def nemochonk_config(profile, obj, engine_bin, alias, vision):
     directly (the engine's own Tekken tokenizer; the HF assets stay serve's copy for counting and refusal)."""
     from tools.gguf_reader import GGUFFile
 
-    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling"} or vision != "off":
+    if set(obj) - {"backend", "weights", "tokenizer", "args", "sampling", "engine_bin"} or vision != "off":
         raise ValueError("nemochonk profiles support text only and no extra profile options")
-    if not isinstance(engine_bin, str) or not Path(engine_bin).is_file() or not os.access(engine_bin, os.X_OK):
-        raise ValueError("expected an executable --engine-bin")
+    engine_bin = _profile_engine(obj, engine_bin)
     if not all(isinstance(obj.get(k), str) and obj[k] for k in ("weights", "tokenizer")):
         raise ValueError("nemochonk profiles require weights and tokenizer paths")
     weights = (profile.parent / obj["weights"]).resolve()
