@@ -37,8 +37,9 @@ Spec *spec_init(llama_model *model_tgt, llama_context *ctx_tgt, const std::strin
                                                types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                                                types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                                                types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR);
-    if (!dflash) {
-        error = "expected one DFlash-family draft model, got: " + common_speculative_type_name_str(types);
+    const bool mtp = types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    if (!dflash && !mtp) {
+        error = "expected one DFlash-family or MTP draft model, got: " + common_speculative_type_name_str(types);
         return nullptr;
     }
     s->params.speculative.types = types;
