@@ -103,6 +103,14 @@ Why split copies? A GPU kernel can access adjacent HIP registrations even when o
 - **Dashboard:** AMD hardware statistics, prompt-cache reuse and separate prompt and generation rates. During decoding, the prefill tile retains the timed prompt read. Cached tokens are excluded from that rate.
 - **Vision:** the tested image path uses a CPU projector. Text generation remains on the hybrid worker.
 
+## Model support
+
+One `--config` router serves several models from one process; each model profile may pin its own engine binary with `engine_bin`, so one router can mix backends. Grammar enforcement is per model: structured-output requests to a model whose engine cannot enforce them are refused, while grammar-capable models sharing the server keep enforcement.
+
+- **Native hybrid worker** (`basalt-json`) — the validated Qwen deployment above, including elastic KV, four overlapping streams and LLGuidance structured output.
+- **GGUF models** (`backend: "gguf"`) — the experimental GGUF worker in `rdna3/gguf-worker/`. Text-only. It has no grammar, so JSON and strict tool requests are refused rather than silently served as free text.
+- **NemoChonk** (`backend: "nemochonk"`) — the pinned native engine (its own HIP build of the model's runtime) behind the same serve line protocol, loading GGUF weights and the model's Tekken tokenizer directly. Reasoning separation and tool calls verified; no grammar, so structured output is refused.
+
 ## Building and trying the AMD backend
 
 1. Start with Linux x86-64, two gfx1100 GPUs, ROCm/HIP, CMake, Ninja and Python 3.12 or newer. Check that ROCm detects both cards.
