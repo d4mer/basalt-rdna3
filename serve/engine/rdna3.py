@@ -209,6 +209,7 @@ NC_NUMERIC = {"--ctx": (1, 1048576), "--chunk": (64, 8192), "--promote": (0, 409
 NC_FLOAT = {"--vram-experts-gb", "--vram-reserve-gb"}
 NC_KV = {"bf16", "q8_0", "q4_0"}
 NC_PATH = {"--mtp-gguf": "file", "--mtp-dir": "dir", "--mmproj": "file"}
+NC_ENUM_PATH = {"--expert-profile": ("auto", "off")}  # the token or a profile file
 
 
 def nemochonk_config(profile, obj, engine_bin, alias, vision):
@@ -250,6 +251,13 @@ def nemochonk_config(profile, obj, engine_bin, alias, vision):
         elif flag == "--gpu-ids":
             if not re.fullmatch(r"\d+(,\d+)*", value):
                 raise ValueError("--gpu-ids must be comma-separated device numbers")
+        elif flag in NC_ENUM_PATH:
+            if value in NC_ENUM_PATH[flag]:
+                continue
+            target = profile.parent / value
+            if value.startswith("-") or not target.is_file():
+                raise ValueError(f"{flag} must be auto, off or an existing profile file")
+            opts[flag] = str(target.resolve())
         elif flag in NC_PATH:
             target = profile.parent / value
             if value.startswith("-") or (NC_PATH[flag] == "file" and not target.is_file()) \
