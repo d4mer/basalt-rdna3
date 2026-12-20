@@ -1,10 +1,12 @@
 #include "protocol.hpp"
 #include "spec.hpp"
 #include "llama.h"
+#include "common.h"
 
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <string>
 #include <thread>
@@ -32,7 +34,8 @@ static bool process_tokens(llama_context *ctx, llama_batch_ext *batch, const std
 int main(int argc, char **argv) {
     std::string model, draft_model;
     std::uint32_t context = 8192, gpu_layers = 0, lookup = 0;
-    std::uint32_t draft_gpu_layers = 10000, spec_n_max = 0;
+    std::uint32_t draft_gpu_layers = 10000, spec_n_max = 0, n_cpu_moe = 0, moe_cache_mib = 0;
+    std::vector<int> cpu_moe_blks;  // explicit block numbers whose experts stay in host RAM
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
         if (flag == "--serve") continue;
@@ -45,6 +48,20 @@ int main(int argc, char **argv) {
         else if (flag == "--max-context" && unsigned_value(value, context) && context > 0) {}
         else if (flag == "--lookup-draft" && unsigned_value(value, lookup) && lookup <= 16) {}
         else if (flag == "--gpu-layers" && unsigned_value(value, gpu_layers) && gpu_layers <= 10000) {}
+        else if (flag == "--n-cpu-moe" && unsigned_value(value, n_cpu_moe) && n_cpu_moe <= 256) {}
+        else if (flag == "--moe-cache-mib" && unsigned_value(value, moe_cache_mib) && moe_cache_mib >= 128 && moe_cache_mib <= 65536) {}
+        else if (flag == "--cpu-moe-blks") {
+            std::size_t p = 0;
+            while (p < value.size()) {
+                const std::size_t c = value.find(',', p);
+                const std::string tok = value.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                if (!tok.empty()) {
+                    try { cpu_moe_blks.push_back(std::stoi(tok)); }
+                    catch (...) { std::cerr << "bad --cpu-moe-blks value\n"; return 2; }
+                }
+                p = c == std::string::npos ? value.size() : c + 1;
+            }
+        }
         else { std::cerr << "unknown or invalid option: " << flag << '\n'; return 2; }
     }
     if (model.empty()) { std::cerr << "--model is required\n"; return 2; }
@@ -55,10 +72,28 @@ int main(int argc, char **argv) {
     llama_backend_init();
     auto params = llama_model_default_params();
     params.n_gpu_layers = static_cast<int>(gpu_layers);
+    // MoE experts of the first N blocks stay in host RAM (the llama.cpp --n-cpu-moe mechanism)
+    std::vector<llama_model_tensor_buft_override> buft_overrides;
+    std::list<std::string> blk_regexes;  // keep the per-block patterns alive, as common.h does
+    if (n_cpu_moe || !cpu_moe_blks.empty()) {
+        if (n_cpu_moe) {
+            llm_add_n_cpu_ffn_overrides(static_cast<int>(n_cpu_moe), LLM_FFN_EXPS_REGEX, buft_overrides);
+        }
+        for (const int blk : cpu_moe_blks) {
+            blk_regexes.push_back(llm_ffn_block_regex(blk, LLM_FFN_EXPS_REGEX));
+            buft_overrides.push_back({ blk_regexes.back().c_str(), ggml_backend_cpu_buffer_type() });
+        }
+        buft_overrides.push_back({ nullptr, nullptr });
+        params.tensor_buft_overrides = buft_overrides.data();
+    }
+    // GPU LRU cache for the experts kept in host RAM (split among devices like the layers).
+    // It is a context parameter in this llama fork (llama_context_params::moe_cache_size).
+    std::size_t moe_cache_bytes = moe_cache_mib ? static_cast<std::size_t>(moe_cache_mib) * 1024 * 1024 : 0;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> m(llama_model_load_from_file(model.c_str(), params), llama_model_free);
     if (!m) { std::cerr << "model load failed\n"; return 1; }
     auto cp = llama_context_default_params();
     cp.n_ctx = context;
+    cp.moe_cache_size = moe_cache_bytes;
     cp.n_batch = 512;
     cp.n_ubatch = 512;
     cp.n_seq_max = 1;

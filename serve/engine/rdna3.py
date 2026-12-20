@@ -126,7 +126,7 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
         raise ValueError("missing GGUF weights")
     args = obj.get("args")
     numeric = {"--max-context": (1, 1048576), "--gpu-layers": (0, 10000), "--lookup-draft": (0, 16),
-               "--draft-gpu-layers": (0, 10000), "--spec-draft-n-max": (1, 32)}
+               "--draft-gpu-layers": (0, 10000), "--spec-draft-n-max": (1, 32), "--n-cpu-moe": (1, 256), "--moe-cache-mib": (128, 65536)}
     if not isinstance(args, list) or not all(isinstance(v, str) and v and "\0" not in v for v in args) or len(args) % 2:
         raise ValueError("GGUF args must be flag-and-value pairs")
     opts = dict(zip(args[::2], args[1::2]))
@@ -138,6 +138,9 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
         if flag == "--draft-model":
             if value.startswith("-") or not (profile.parent / value).is_file():
                 raise ValueError("--draft-model must be an existing draft model file")
+        elif flag == "--cpu-moe-blks":
+            if not re.fullmatch(r"\d+(,\d+)*", value):
+                raise ValueError("--cpu-moe-blks must be comma-separated block numbers")
         elif flag in numeric:
             if not value.isdigit() or not numeric[flag][0] <= int(value) <= numeric[flag][1]:
                 raise ValueError("invalid or unsupported GGUF worker options")
