@@ -120,7 +120,7 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "mistral5":
         from serve.models.mistral5 import Mistral5
         return Mistral5()
-    if arch == "museglimmer":
+    if arch in ("museglimmer", "muse-glimmer"):   # GGUF files carry the hyphenated architecture name
         from serve.models.museglimmer import MuseGlimmer
         return MuseGlimmer()
     if arch == "inkling2":
@@ -129,9 +129,6 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "nemochonk":
         from serve.models.nemochonk import NemoChonk
         return NemoChonk()
-    if arch == "muse-glimmer":
-        from serve.models.muse_glimmer import MuseGlimmer
-        return MuseGlimmer()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template

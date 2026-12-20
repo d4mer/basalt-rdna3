@@ -23,5 +23,31 @@ class DateLine(unittest.TestCase):
         self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
 
 
+class ToolResults(unittest.TestCase):
+    """The server orders a turn's tool results by their calls and strips the ids before the template sees them; the
+    renderer must still name each result (the template raises on a nameless one). Regression: a muse-glimmer GGUF
+    served through the plain template refused every standard OpenAI tool-result turn."""
+
+    REQ = {"messages": [
+        {"role": "user", "content": "weather in Madrid?"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Madrid\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\": 22}"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+                                                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}
+
+    def test_standard_tool_result_turn_names_its_call(self):
+        from serve import frontend
+        messages, tools, kwargs = frontend.openai_to_messages(dict(self.REQ))
+        text = MuseGlimmer().template(TEMPLATE).render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+        self.assertIn('<tool_output name="get_weather">', text)
+        self.assertNotIn('<tool_output name="tool">', text)      # named after its call, not the fallback
+
+    def test_hyphenated_gguf_architecture_gets_this_dialect(self):
+        from serve.models import dialect_for
+        self.assertIs(type(dialect_for("muse-glimmer")), MuseGlimmer)
+        self.assertIs(type(dialect_for("museglimmer")), MuseGlimmer)
+
+
 if __name__ == "__main__":
     unittest.main()

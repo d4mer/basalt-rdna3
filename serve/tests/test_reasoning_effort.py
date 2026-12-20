@@ -20,7 +20,7 @@ from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
-from serve.models import muse_glimmer as worker_muse, nemochonk as worker_nemo
+from serve.models import museglimmer as worker_muse, nemochonk as worker_nemo
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
