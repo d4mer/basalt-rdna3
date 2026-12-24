@@ -89,11 +89,9 @@ def reader():
             if inline:                                            # (an engine without held prompts refuses the request)
                 print("ERR this engine holds no prompts", flush=True)
                 continue
-            if l.startswith("PROMPTI"):
-                w = l.split()
-                hold([int(x) for x in w[-1].split(",")] if len(w) > 1 and w[-1] != "img" else [])
-            else:
-                hold(tok(rd.read(int(l.split()[1])).decode()))
+            w = l.split()
+            hold(tok(rd.read(int(w[1])).decode()) if w[0] == "PROMPT" else
+                 [int(x) for x in w[-1].split(",")] if len(w) > 1 and w[-1] != "img" else [])
             continue
         lines.put(l)
     lines.put(None)
