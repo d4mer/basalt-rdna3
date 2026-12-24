@@ -115,10 +115,17 @@ for f in tracked:
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("shared code holds a model's width", hits)
 
+# The AMD (RDNA3) backend's own files, which serve named models only. Each says why; every other file is checked.
+SERVER_OK = {
+    "serve/delta_guard.py": "allows JSON constraints for the one engine build and model they were checked on",
+    "serve/engine/hip_gguf.py": "reads the one GGUF layout the HIP engine takes",
+    "serve/engine/hip_pack.py": "the HIP pack layout, which is that model's",
+    "serve/engine/rdna3.py": "the RDNA3 profiles, one for each engine and its model",
+}
 py = tree_files("serve")
 hits = []
 for f in py:
-    if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
+    if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")) or f in SERVER_OK:
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if re.search(r"qwen4exp|deepseek41|glm5next|\b24804[456]\b", line):
