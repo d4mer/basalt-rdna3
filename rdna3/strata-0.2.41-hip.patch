@@ -1,0 +1,322 @@
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 671ad2a1f..7a8205739 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -344,7 +344,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+                 kStrataGlimmerVersion,
+                 gpus,
+                 cfg.vocab_size,
+-                n_slots,
++                n_slots > 1 ? n_slots : 0,  // solo: GEN only; a BGEN would bypass the prompt cache of GEN
+                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
+                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
+                 ri.dflash_loaded ? 1 : 0,
+diff --git a/engine/src/glimmer/hip/glimmer_hip_engine.cu b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+index 3181d05d0..041aa258a 100644
+--- a/engine/src/glimmer/hip/glimmer_hip_engine.cu
++++ b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+@@ -857,6 +857,197 @@ struct GlimmerEngine::Impl {
+         kv_corrupted = true;
+     }
+ 
++    // ---- Parked conversations (GLIMMER_PARK_SLOTS=N): the solo KV cache holds one conversation. A request for another
++    // one copies it to system RAM and brings its own back, so N+1 conversations taking turns each keep their prefix. ----
++    struct ParkedConversation {
++        std::vector<int32_t> ids;
++        int64_t swa_oldest = 0, df_oldest = 0, df_valid_from = 0;
++        uint64_t stamp = 0;
++        std::unique_ptr<uint8_t[]> buf;
++        size_t cap = 0;
++    };
++    std::vector<ParkedConversation> parked;
++    uint64_t park_clock = 0;
++    const int park_slots = std::getenv("GLIMMER_PARK_SLOTS") != nullptr
++                               ? std::clamp(std::atoi(std::getenv("GLIMMER_PARK_SLOTS")), 0, 15) : 0;
++
++    // Tokens of `prompt` a cache in this state can resume from (the same intact-window rules as generate()).
++    int resumable(const std::vector<int32_t>& ids, int64_t swa_oldest, int64_t df_floor,
++                  const std::vector<int32_t>& prompt) const {
++        const int n_prompt = static_cast<int>(prompt.size());
++        const int lim = std::min(n_prompt - 1, static_cast<int>(ids.size()));
++        int m = 0;
++        while (m < lim && ids[static_cast<size_t>(m)] == prompt[static_cast<size_t>(m)]) ++m;
++        if (m > 0 && target_swa_ring_cap > 0 && swa_oldest > 0 &&
++            std::max<int64_t>(0, static_cast<int64_t>(m) + 1 - target_sw_win) < swa_oldest) return 0;
++        if (m > 0 && model.df_cfg.enabled) {
++            const int64_t earliest = draft_sw_win > 0
++                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + model.df_cfg.block_size - draft_sw_win) : 0;
++            if (earliest < df_floor) return 0;
++        }
++        return m;
++    }
++
++    // Every KV region a conversation of n tokens occupies, in a fixed order: fn(device, pointer, saved bytes, row bytes,
++    // linear). A ring that has wrapped is copied whole, anything else holds rows [0, n).
++    template <typename Fn>
++    void each_kv_region(int64_t n, int64_t swa_oldest, int64_t df_oldest, Fn&& fn) {
++        const auto& cfg = model.cfg;
++        auto rows_of = [n](int ring, int64_t oldest) -> size_t {
++            if (ring <= 0) return static_cast<size_t>(n);
++            return static_cast<size_t>(oldest > 0 ? ring : std::min<int64_t>(n, ring));
++        };
++        for (int l = 0; l < cfg.n_layers; ++l) {
++            const int d = model.layers[l].device;
++            auto& w = ws[d];
++            const bool full = cfg.sw_pattern[l] == 0;
++            const KvMode mode = full ? global_kv_mode : swa_kv_mode;
++            const size_t rb = kv_row_bytes_for_mode(mode, cfg.n_kv, cfg.head_dim);
++            const int ring = full ? 0 : target_swa_ring_cap;
++            const size_t rows = rows_of(ring, swa_oldest);
++            void* k = mode == KvMode::Fp16 ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
++            void* v = mode == KvMode::Fp16 ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
++            fn(d, k, rows * rb, rb, ring <= 0);
++            fn(d, v, rows * rb, rb, ring <= 0);
++        }
++        if (!model.df_cfg.enabled) return;
++        const auto& dc = model.df_cfg;
++        auto& w = ws[model.draft_device];
++        const size_t rb = static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
++        const size_t rows = rows_of(draft_kv_ring_cap, df_oldest);
++        for (int l = 0; l < dc.n_layers; ++l) {
++            fn(model.draft_device, static_cast<void*>(w.df_cache_k[l]), rows * rb, rb, draft_kv_ring_cap <= 0);
++            fn(model.draft_device, static_cast<void*>(w.df_cache_v[l]), rows * rb, rb, draft_kv_ring_cap <= 0);
++        }
++    }
++
++    void sync_kv_devices() {
++        for (int d = 0; d < model.num_gpus; ++d) {
++            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
++        }
++    }
++
++    static uint64_t host_available_bytes() {
++        std::FILE* f = std::fopen("/proc/meminfo", "r");
++        if (f == nullptr) return 0;
++        char line[160];
++        unsigned long long kb = 0;
++        while (std::fgets(line, sizeof line, f) != nullptr) {
++            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
++        }
++        std::fclose(f);
++        return static_cast<uint64_t>(kb) << 10;
++    }
++
++    void park_live() {
++        const double t0 = now_sec();
++        const int64_t n = static_cast<int64_t>(cached_prompt.size());
++        size_t total = 0;
++        each_kv_region(n, target_swa_oldest, draft_kv_oldest,
++                       [&](int, void*, size_t bytes, size_t, bool) { total += bytes; });
++        ParkedConversation c;
++        if (static_cast<int>(parked.size()) >= park_slots) {    // the least recently used one gives up its buffer
++            auto old = std::min_element(parked.begin(), parked.end(),
++                                        [](const auto& a, const auto& b) { return a.stamp < b.stamp; });
++            std::fprintf(stderr, "[glimmer] parked conversation of %zu tokens dropped\n", old->ids.size());
++            c.buf = std::move(old->buf);
++            c.cap = old->cap;
++            parked.erase(old);
++        }
++        if (c.cap < total) {
++            c.buf.reset();
++            c.cap = 0;
++            if (host_available_bytes() < total + (8ull << 30)) {
++                std::fprintf(stderr, "[glimmer] not parking %lld tokens: system RAM is short\n", static_cast<long long>(n));
++                return;
++            }
++            c.buf.reset(new (std::nothrow) uint8_t[total]);
++            if (!c.buf) return;
++            c.cap = total;
++        }
++        sync_kv_devices();
++        size_t off = 0;
++        bool ok = true;
++        each_kv_region(n, target_swa_oldest, draft_kv_oldest, [&](int d, void* p, size_t bytes, size_t, bool) {
++            ok = ok && cudaSetDevice(d) == cudaSuccess &&
++                 (bytes == 0 || cudaMemcpy(c.buf.get() + off, p, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
++            off += bytes;
++        });
++        if (!ok) {
++            (void)cudaGetLastError();
++            std::fprintf(stderr, "[glimmer] parking failed, the conversation will be read again\n");
++            return;
++        }
++        c.ids = cached_prompt;
++        c.swa_oldest = target_swa_oldest;
++        c.df_oldest = draft_kv_oldest;
++        c.df_valid_from = draft_kv_valid_from;
++        c.stamp = ++park_clock;
++        parked.push_back(std::move(c));
++        std::fprintf(stderr, "[glimmer] parked %lld tokens (%.0f MiB) in %.0f ms, %zu held\n", static_cast<long long>(n),
++                     static_cast<double>(total) / 1048576.0, (now_sec() - t0) * 1000.0, parked.size());
++    }
++
++    void unpark(const ParkedConversation& c, int m) {
++        const double t0 = now_sec();
++        invalidate_cache();
++        ensure_kv_mapped(m);
++        sync_kv_devices();
++        size_t off = 0;
++        bool ok = true;
++        each_kv_region(static_cast<int64_t>(c.ids.size()), c.swa_oldest, c.df_oldest,
++                       [&](int d, void* p, size_t bytes, size_t rb, bool linear) {
++            const size_t want = linear ? std::min(bytes, static_cast<size_t>(m) * rb) : bytes;
++            ok = ok && cudaSetDevice(d) == cudaSuccess &&
++                 (want == 0 || cudaMemcpy(p, c.buf.get() + off, want, cudaMemcpyHostToDevice) == cudaSuccess);
++            off += bytes;
++        });
++        if (!ok) {
++            (void)cudaGetLastError();
++            std::fprintf(stderr, "[glimmer] restoring a conversation failed, reading it again\n");
++            return;
++        }
++        cached_prompt.assign(c.ids.begin(), c.ids.begin() + m);
++        target_swa_oldest = c.swa_oldest;
++        draft_kv_oldest = c.df_oldest;
++        draft_kv_valid_from = c.df_valid_from;
++        kv_corrupted = false;
++        std::fprintf(stderr, "[glimmer] restored %d of %zu tokens in %.0f ms\n", m, c.ids.size(), (now_sec() - t0) * 1000.0);
++    }
++
++    // Puts the conversation `prompt` continues into the live cache, parking the one it replaces.
++    void select_conversation(const std::vector<int32_t>& prompt) {
++        const int live_n = kv_corrupted ? 0 : static_cast<int>(cached_prompt.size());
++        const int live = live_n == 0 ? 0
++            : resumable(cached_prompt, target_swa_oldest, std::max(draft_kv_oldest, draft_kv_valid_from), prompt);
++        int best = -1, best_m = live + 255;
++        for (size_t i = 0; i < parked.size(); ++i) {
++            const auto& c = parked[i];
++            const int m = resumable(c.ids, c.swa_oldest, std::max(c.df_oldest, c.df_valid_from), prompt);
++            if (m > best_m) { best = static_cast<int>(i); best_m = m; }
++        }
++        // A prompt that keeps at least half of the live conversation continues it (only a reply's reasoning went).
++        const bool keep_live = live_n - live >= 512 && (best >= 0 || live < live_n / 2);
++        if (best < 0) {
++            if (keep_live) park_live();
++            return;
++        }
++        ParkedConversation c;
++        parked[static_cast<size_t>(best)].stamp = ++park_clock;
++        std::swap(c, parked[static_cast<size_t>(best)]);
++        parked.erase(parked.begin() + best);
++        const bool shared_only = best_m < static_cast<int>(c.ids.size()) / 2;   // another conversation's opening
++        if (keep_live) park_live();
++        unpark(c, best_m);
++        if (!shared_only) return;
++        parked.push_back(std::move(c));
++        if (static_cast<int>(parked.size()) > park_slots) {
++            parked.erase(std::min_element(parked.begin(), parked.end(),
++                                          [](const auto& a, const auto& b) { return a.stamp < b.stamp; }));
++        }
++    }
++
+     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
+         return w.has_wmma && !disable_tc16;
+     }
+@@ -999,7 +1190,17 @@ struct GlimmerEngine::Impl {
+             out_ring_cap = 0;
+             return;
+         }
+-        const int64_t need = static_cast<int64_t>(sw_win) + static_cast<int64_t>(max_write_t);
++        int64_t need = static_cast<int64_t>(sw_win) + static_cast<int64_t>(max_write_t);
++        // GLIMMER_SWA_REWIND=N keeps N more tokens than the window needs, so that a next turn which drops the last
++        // reply's reasoning can rewind to the shared prefix instead of reading the whole prompt again. The capacity
++        // is rounded up to a power of two (the kernels' mask path).
++        const char* env_rw = std::getenv("GLIMMER_SWA_REWIND");
++        const int64_t rewind = env_rw ? std::clamp<int64_t>(std::atoll(env_rw), 0, 65536) : 0;
++        if (rewind > 0) {
++            int64_t cap = 1;
++            while (cap < need + rewind) cap <<= 1;
++            need = cap;
++        }
+         if (need >= max_ctx_v) {
+             out_alloc_cap = max_ctx_v;
+             out_ring_cap = 0;
+@@ -4972,6 +5173,9 @@ std::vector<int32_t> GlimmerEngine::generate(
+     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+ 
++    if (impl_->park_slots > 0 && !impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
++        impl_->select_conversation(prompt_ids);
++    }
+     int cached = 0;
+     if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
+         reuse_prefix && !impl_->cached_prompt.empty()) {
+@@ -5015,6 +5219,15 @@ std::vector<int32_t> GlimmerEngine::generate(
+         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
+         : 0;
+ 
++    // A request cancelled between prefill chunks leaves [0, done) intact: keep it, so the next request resumes there
++    // instead of reading the whole conversation again.
++    auto keep_prefilled = [&](int done) {
++        if (pos0_override >= 0 || impl_->paged_batch_active) return;
++        impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + done);
++        impl_->kv_corrupted = false;
++        inv_guard.disarm();
++    };
++
+     const int chunk_cap = impl_->solo_prefill_chunk_cap();
+     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
+         const int chunk = std::min(chunk_cap, n_prompt - off);
+@@ -5056,6 +5269,7 @@ std::vector<int32_t> GlimmerEngine::generate(
+                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                     stats.pp_s = now_sec() - t_setup_done;
+                     stats.wall_s = now_sec() - t_start;
++                    keep_prefilled(off + chunk);
+                     return {};
+                 }
+             }
+@@ -5073,6 +5287,7 @@ std::vector<int32_t> GlimmerEngine::generate(
+             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                 stats.pp_s = now_sec() - t_setup_done;
+                 stats.wall_s = now_sec() - t_start;
++                keep_prefilled(off + chunk);
+                 return {};
+             }
+         }
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 4c2a3f537..39e907c98 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -216,7 +216,14 @@ add_library(ncx_zstd STATIC
+   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+ target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+ target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
++if(NEMOCHONK_HIP)
++  # HIP: ncx_peer.cu is CUDA PTX (system-scope acquire/release, %globaltimer) and stays out of the
++  # HIP build, as upstream intends - link the peer stub instead. CUDA-suffixed sources compile as HIP.
++  add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer_hip_stub.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
++  set_source_files_properties(ncx/ncx_main.cu ncx/ncx_kernels.cu ncx/ncx_vision.cu PROPERTIES LANGUAGE HIP)
++else()
++  add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
++endif()
+ target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
+ target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+ target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
+@@ -236,7 +243,11 @@ endif()
+ # ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
+ add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+ target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include PRIVATE ${_engine_root}/third_party/stb)
+-target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
++if(NEMOCHONK_HIP)
++  target_link_libraries(ncx_vision PUBLIC hip::host roc::hipblas Threads::Threads ncx_zstd)
++else()
++  target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
++endif()
+ target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
+   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
+ add_executable(ncx_vision_test ncx/ncx_vision_test.cpp)
+@@ -283,7 +294,11 @@ target_link_libraries(ncx PRIVATE ncx_cpuexp)
+ 
+ add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+ target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+-target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
++if(NEMOCHONK_HIP)
++  target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd hip::host)
++else()
++  target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
++endif()
+ target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+                        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
+ if(_nc_target_cuda_archs)

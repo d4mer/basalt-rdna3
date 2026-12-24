@@ -25,6 +25,8 @@ def model_config(path, engine_bin, alias, vision="off", vision_exe=None):
         return gguf_config(profile, obj, engine_bin, alias, vision)
     if isinstance(obj, dict) and obj.get("backend") == "nemochonk":
         return nemochonk_config(profile, obj, engine_bin, alias, vision)
+    if isinstance(obj, dict) and obj.get("backend") == "glimmer":
+        return glimmer_config(profile, obj, engine_bin, alias, vision)
     if not isinstance(obj, dict) or set(obj) - {"args", "sampling", "env", "projector", "weights", "maya_bin"}:
         raise ValueError("expected an RDNA3 profile with args and optional sampling, env, weights and projector")
     args = obj.get("args")
@@ -291,6 +293,73 @@ def nemochonk_config(profile, obj, engine_bin, alias, vision):
                 args=["--model", str(weights), *flat], cwd=str(profile.parent),
                 model_name=alias or "nemochonk-nano-95b", arch="nemochonk", gpu_smi=[0, 1], tokenizer=files,
                 sampling=sampling, hip_env={}, items=[], start_lines=[], experimental_gguf=True)
+
+
+GLIMMER_NUMERIC = {"--ctx": (64, 1048576), "--gpus": (1, 2), "--split-layer": (1, 1024), "--prefill-chunk": (64, 4096)}
+GLIMMER_CHOICE = {"--draft-k": ("4", "8", "15"), "--suffix": ("auto", "0", "1"), "--kv-swa": ("auto", "fp16", "q8_0"),
+                  "--kv": ("auto", "fp16", "q8_0", "q5_0", "q4_0", "q4_1")}
+
+
+def glimmer_config(profile, obj, engine_bin, alias, vision):
+    """strata-glimmer: the native Muse-Glimmer engine behind the same --serve line protocol. swa_rewind (tokens) sizes
+    the sliding-window cache so a turn that drops the last reply's reasoning keeps the conversation it shares.
+    conversations keeps that many of them, the idle ones in system RAM; requests still run one at a time."""
+    from tools.gguf_reader import GGUFFile
+
+    if set(obj) - {"backend", "weights", "draft", "tokenizer", "args", "sampling", "engine_bin", "swa_rewind",
+                       "conversations"} \
+            or vision != "off":
+        raise ValueError("glimmer profiles support text only and no extra profile options")
+    engine_bin = _profile_engine(obj, engine_bin)
+    if not all(isinstance(obj.get(k), str) and obj[k] for k in ("weights", "tokenizer")):
+        raise ValueError("glimmer profiles require weights and tokenizer paths")
+    weights = (profile.parent / obj["weights"]).resolve()
+    if not weights.is_file():
+        raise ValueError("missing GGUF weights")
+    meta = GGUFFile(weights).metadata
+    if meta.get("general.architecture") != "muse-glimmer":
+        raise ValueError("glimmer profiles require muse-glimmer GGUF weights")
+    pres = {"llama4", "inkling2"}
+    if meta.get("tokenizer.ggml.pre") not in pres:
+        raise ValueError("unsupported glimmer tokenizer")
+    _gguf_shards(weights, meta)
+    args = obj.get("args")
+    if not isinstance(args, list) or not all(isinstance(v, str) and v for v in args) or len(args) % 2:
+        raise ValueError("glimmer args must be flag-and-value pairs")
+    opts = dict(zip(args[::2], args[1::2]))
+    if len(opts) != len(args) // 2 or "--ctx" not in opts:
+        raise ValueError("glimmer args must be unique and carry --ctx")
+    for flag, value in opts.items():
+        low, high = GLIMMER_NUMERIC.get(flag, (1, 0))
+        if value not in GLIMMER_CHOICE.get(flag, ()) and not (value.isdigit() and low <= int(value) <= high):
+            raise ValueError("invalid or unsupported glimmer engine option")
+    trained = meta.get("muse-glimmer.context_length")
+    if isinstance(trained, int) and int(opts["--ctx"]) > trained:
+        raise ValueError("requested context exceeds model context")
+    draft = []
+    if "draft" in obj:
+        path = (profile.parent / obj["draft"]).resolve() if isinstance(obj["draft"], str) and obj["draft"] else None
+        if path is None or not path.is_file():
+            raise ValueError("draft must be an existing draft model file")
+        draft = ["--draft", str(path)]
+    rewind = obj.get("swa_rewind", 0)
+    if type(rewind) is not int or not 0 <= rewind <= 65536:
+        raise ValueError("swa_rewind must be 0 to 65536 tokens")
+    conversations = obj.get("conversations", 1)
+    if type(conversations) is not int or not 1 <= conversations <= 16:
+        raise ValueError("conversations must be 1 to 16")
+    env = {"GLIMMER_SWA_REWIND": str(rewind)} if rewind else {}
+    if conversations > 1:
+        env["GLIMMER_PARK_SLOTS"] = str(conversations - 1)
+    sampling = obj.get("sampling", {})
+    if not isinstance(sampling, dict) or set(sampling) - {"temperature", "top_p", "top_k", "min_p", "seed"}:
+        raise ValueError("unsupported glimmer sampling defaults")
+    return dict(hip_views=None, vision=None, engine_bin=os.path.abspath(engine_bin),
+                args=["--model", str(weights), *draft, *args], cwd=str(profile.parent),
+                model_name=alias or "muse-glimmer-30b", arch="muse-glimmer", gpu_smi=[0, 1],
+                tokenizer=_gguf_tokenizer(profile.parent / obj["tokenizer"], meta, pres), sampling=sampling,
+                hip_env=env, items=[], start_lines=[],
+                experimental_gguf=True)
 
 
 def maya_config(profile, obj, alias, vision):

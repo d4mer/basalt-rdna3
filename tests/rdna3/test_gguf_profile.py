@@ -74,6 +74,25 @@ class GGUFProfileTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.config()
 
+    def test_glimmer_backend(self):
+        self.metadata.update({"general.architecture": "muse-glimmer", "tokenizer.ggml.pre": "llama4",
+                              "muse-glimmer.context_length": 8192})
+        tok = self.root / "tokenizer" / "tokenizer.json"
+        tok.write_text(json.dumps({"pre": "llama4", "vocab_size": 2}))
+        self.profile.update(backend="glimmer", draft="model.gguf", swa_rewind=12000, conversations=4,
+                            args=["--ctx", "4096", "--gpus", "1", "--draft-k", "15"])
+        cfg = self.config()
+        self.assertEqual(cfg["arch"], "muse-glimmer")
+        self.assertIn("--draft", cfg["args"])
+        self.assertEqual(cfg["hip_env"], {"GLIMMER_SWA_REWIND": "12000", "GLIMMER_PARK_SLOTS": "3"})
+        good = dict(self.profile)
+        for bad in (dict(swa_rewind=70000), dict(swa_rewind=True), dict(conversations=0), dict(draft="missing.gguf"), dict(extra=1),
+                    dict(args=["--gpus", "1"]), dict(args=["--ctx", "9000"]), dict(args=["--ctx", "4096", "--draft-k", "7"]),
+                    dict(args=["--ctx", "4096", "--port", "1"])):
+            self.profile = {**good, **bad}
+            with self.assertRaises(ValueError, msg=bad):
+                self.config()
+
     def test_strict_requests_cannot_silently_bypass_constraints(self):
         svc = object.__new__(ServiceLoad)
         svc.experimental_gguf, svc.grammar, svc.grammar_engine = True, False, False

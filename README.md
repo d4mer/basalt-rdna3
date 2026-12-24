@@ -109,6 +109,7 @@ One `--config` router serves several models from one process; each model profile
 
 - **Native hybrid worker** (`basalt-json`) — the validated Qwen deployment above, including elastic KV, four overlapping streams and LLGuidance structured output.
 - **GGUF models** (`backend: "gguf"`) — the experimental GGUF worker in `rdna3/gguf-worker/`. Text-only. It has no grammar, so JSON and strict tool requests are refused rather than silently served as free text.
+- **Muse Glimmer** (`backend: "glimmer"`) — Strata's native `strata-glimmer` HIP engine with its DFlash drafter, on one or two cards. `swa_rewind` (tokens) keeps enough of the sliding-window cache for the next turn to reuse the conversation instead of reading it again, and `conversations` keeps that many of them, the idle ones in system RAM, while requests run one at a time; both need the engine built with `rdna3/strata-0.2.41-hip.patch` (Strata v0.2.41, commit `b931c3063`), which also keeps a cancelled read and fixes the NemoChonk HIP build. Text-only, no grammar.
 - **NemoChonk** (`backend: "nemochonk"`) — the pinned native engine (its own HIP build of the model's runtime) behind the same serve line protocol, loading GGUF weights and the model's Tekken tokenizer directly. Reasoning separation and tool calls verified; no grammar, so structured output is refused. Peer mode (`--gpus 1 --gpu-ids 0 --peer-device 1`) keeps the layers and KV on one card and computes experts on both; it decoded faster than the layer split (`--gpus 2`) in our tests.
 
 ## Building and trying the AMD backend
