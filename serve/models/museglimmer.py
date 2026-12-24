@@ -126,6 +126,15 @@ def _unattr(s: str) -> str:
             .replace("&amp;", "&"))
 
 
+def tool_name(name: str, tools: dict) -> str:
+    """The offered tool a written name means. The template's own examples read `tool_name.function_name`, so the model
+    sometimes writes a plain tool `bash` as `bash.bash` or `functions.bash`; a name that was offered stays as it is."""
+    head, dot, tail = name.partition(".")
+    if dot and name not in tools and tail in tools and head in (tail, "functions", "tools"):
+        return tail
+    return name
+
+
 def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
     """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
     calls = []
@@ -133,7 +142,7 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
         end = body.find(INVOKE_END, m.end())
         if end < 0:
             break
-        name = _unattr(m.group(1))
+        name = tool_name(_unattr(m.group(1)), tools)
         props = frontend._tool_properties(tools.get(name))
         args = {}
         for p in _PARAM.finditer(body[m.end():end]):
@@ -356,7 +365,7 @@ class GlimmerParser:
                 rest = rest[len(CALLS):].lstrip()
                 m = _INVOKE_HEAD.match(rest)
             if m:
-                self.call = ToolCall(name=_unattr(m.group(1)), arguments={})
+                self.call = ToolCall(name=tool_name(_unattr(m.group(1)), self.tools), arguments={})
                 self.args = {}
                 self.first = True
                 self.sub = "invoke"

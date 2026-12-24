@@ -214,6 +214,18 @@ class Parse(unittest.TestCase):
         self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args")])
         self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris"}))
 
+    def test_doubled_tool_name_is_the_offered_tool(self):
+        def names(name, tools, **kw):
+            text = f' to={name}<|message|>{CALLS}\n<atem:invoke name="{name}">\n<atem:parameter name="n">3</atem:parameter>\n' \
+                   f'</atem:invoke>\n{CALLS_END}<|eot|>'
+            return [(e.call.name, e.call.arguments) for e in parse(text, tools=tools, **kw) if e.kind == "tool_call"]
+        dotted = WEATHER + [{**WEATHER[0], "name": "get_weather.get_weather"}]
+        for kw in ({}, {"chunk": 1}, {"stream_tools": False}):
+            for name in ("get_weather", "get_weather.get_weather", "functions.get_weather"):
+                self.assertEqual(names(name, WEATHER, **kw), [("get_weather", {"n": 3})], (name, kw))
+            self.assertEqual(names("get_weather.get_weather", dotted, **kw)[0][0], "get_weather.get_weather")
+            self.assertEqual(names("github.get_weather", WEATHER, **kw)[0][0], "github.get_weather")   # not guessed
+
     def test_no_invoke_is_content(self):
         events = parse(" to=get_weather" + MESSAGE + "<atem:function_calls>hello</atem:function_calls>" + EOT, tools=WEATHER)
         self.assertEqual(merged(events), [("content", "<atem:function_calls>hello</atem:function_calls>")])
