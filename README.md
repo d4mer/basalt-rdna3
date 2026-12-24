@@ -4,7 +4,7 @@
 
 Basalt provides the server, web interface and model-facing software. This fork connects them to a HIP worker for AMD RDNA3. The primary target is **Qwen3.8-Flash-Next** on Linux. The aim is to serve long conversations and concurrent coding agents without loading a separate copy of the model for every client.
 
-[AMD build and tests](docs/rdna3.md) · [Original Basalt README](README.upstream.md) · [Upstream website](https://basaltllm.com) · [License](LICENSE)
+[AMD build and tests](docs/rdna3.md) · [Upstream NVIDIA models](docs/upstream-models.md) · [Original Basalt README](README.upstream.md) · [Upstream website](https://basaltllm.com) · [License](LICENSE)
 
 > **Which branch?** Use [rdna3](https://github.com/d4mer/basalt-rdna3/tree/rdna3) for the AMD implementation. The original NVIDIA instructions and model list describe upstream Basalt, not a compatibility guarantee for this backend.
 

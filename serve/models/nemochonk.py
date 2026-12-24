@@ -97,6 +97,9 @@ class NemoChonk(Dialect):
     name = "nemochonk"
     stop_texts = ("</s>",)
     marked_controls = tuple(MARKS)
+    def control_mark(self, tag):
+        return MARKS[tag]
+
     thinks_in_blocks = True
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}

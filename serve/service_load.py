@@ -11,6 +11,7 @@ from serve.util import vram
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.service_core import Outcome, RamShort
+from serve.util.lazy import Lazy
 
 
 class ServiceLoad:
@@ -57,6 +58,15 @@ class ServiceLoad:
                 self.loading = False
         self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
         threading.Thread(target=run, daemon=True).start()
+        # The registration thread can build these while the single engine loads.
+        # Leave each wrapper in place so a concurrent request uses the same lock.
+        for obj in (self._tok, self._template):
+            if isinstance(obj, Lazy):
+                try:
+                    obj.get()
+                except Exception:
+                    # A failed factory stays available for the normal request error path.
+                    break
 
     def ensure_loaded(self):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
@@ -307,7 +317,7 @@ class ServiceLoad:
             raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
                              "on this server; start it without --no-grammar, or send strict: true")
 
-    def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
+    def grammar_for(self, tools, tool_choice, raw_tools, response_format, parallel: bool = True) -> dict | None:
         """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
         if (getattr(self, "experimental_gguf", False)
                 and grammar_spec(False, tools, tool_choice, raw_tools, response_format) is not None):
@@ -317,7 +327,7 @@ class ServiceLoad:
         if getattr(self, "rdna3_grammar", False):        # the pinned RDNA3 engine: refuse what its grammar cannot hold
             from serve.delta_guard import guard
             return guard(self.grammar_engine, tools, raw_tools, response_format)
-        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, parallel)
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""

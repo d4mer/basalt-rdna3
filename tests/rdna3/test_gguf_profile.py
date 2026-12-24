@@ -73,13 +73,12 @@ class GGUFProfileTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             svc.grammar_for([tool], None, [tool], None)
 
-    def test_server_requires_explicit_no_grammar(self):
+    def test_server_allows_global_grammar_with_gguf(self):
         a = SimpleNamespace(rdna3=True, mock_engine=False, vision="off", model_cache_mib=0, idle_sleep=0,
-                            gpu_mode=None, gpu_share=None, gpu=None, model=str(self.path),
+                            gpu_mode=None, gpu_share=None, gpu=None, model=str(self.path), config=None,
                             engine_bin=sys.executable, alias="test", vision_exe=None, grammar=True)
         with patch("serve.engine.rdna3.model_config", return_value={"experimental_gguf": True}):
-            with self.assertRaises(ModelError):
-                check_model(a, [], [], [], None, None)
+            self.assertTrue(check_model(a, [], [], [], None, None)["experimental_gguf"])
             a.grammar = False
             self.assertTrue(check_model(a, [], [], [], None, None)["experimental_gguf"])
 
