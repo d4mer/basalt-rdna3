@@ -109,7 +109,7 @@ One `--config` router serves several models from one process; each model profile
 
 - **Native hybrid worker** (`basalt-json`) — the validated Qwen deployment above, including elastic KV, four overlapping streams and LLGuidance structured output.
 - **GGUF models** (`backend: "gguf"`) — the experimental GGUF worker in `rdna3/gguf-worker/`. Text-only. It has no grammar, so JSON and strict tool requests are refused rather than silently served as free text.
-- **NemoChonk** (`backend: "nemochonk"`) — the pinned native engine (its own HIP build of the model's runtime) behind the same serve line protocol, loading GGUF weights and the model's Tekken tokenizer directly. Reasoning separation and tool calls verified; no grammar, so structured output is refused.
+- **NemoChonk** (`backend: "nemochonk"`) — the pinned native engine (its own HIP build of the model's runtime) behind the same serve line protocol, loading GGUF weights and the model's Tekken tokenizer directly. Reasoning separation and tool calls verified; no grammar, so structured output is refused. Peer mode (`--gpus 1 --gpu-ids 0 --peer-device 1`) keeps the layers and KV on one card and computes experts on both; it decoded faster than the layer split (`--gpus 2`) in our tests.
 
 ## Building and trying the AMD backend
 

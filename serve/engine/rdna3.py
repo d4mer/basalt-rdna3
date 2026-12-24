@@ -212,7 +212,8 @@ def gguf_config(profile, obj, engine_bin, alias, vision):
 NC_NUMERIC = {"--ctx": (1, 1048576), "--chunk": (64, 8192), "--promote": (0, 4096), "--elastic": (0, 1),
               "--kv-init": (1, 1048576), "--lookup": (0, 16), "--cpu-threads": (1, 512), "--gpus": (1, 8),
               "--mtp": (0, 1), "--mtp-depth": (1, 5), "--mtp-adaptive": (0, 1), "--mtp-sample": (0, 1),
-              "--cuda-graph": (0, 1)}
+              "--cuda-graph": (0, 1), "--peer-device": (0, 7),
+              "--peer-direct": (0, 0)}   # 1 can hang an AMD card: its bounded wait needs a timer HIP reports as 0
 NC_FLOAT = {"--vram-experts-gb", "--vram-reserve-gb"}
 NC_KV = {"bf16", "q8_0", "q4_0"}
 NC_PATH = {"--mtp-gguf": "file", "--mtp-dir": "dir", "--mmproj": "file"}
@@ -272,6 +273,12 @@ def nemochonk_config(profile, obj, engine_bin, alias, vision):
             opts[flag] = str(target.resolve())
         else:
             raise ValueError("invalid or unsupported nemochonk engine option")
+    if "--peer-device" in opts:              # one card runs the layers and holds the KV, the peer computes experts
+        if opts.get("--gpus") != "1" or opts.get("--gpu-ids", "0") in (opts["--peer-device"], "") \
+                or "," in opts.get("--gpu-ids", "0"):
+            raise ValueError("--peer-device needs --gpus 1 and another card than --gpu-ids")
+    elif "--peer-direct" in opts:
+        raise ValueError("--peer-direct needs --peer-device")
     trained = meta.get("nemochonk.context_length")
     if isinstance(trained, int) and int(opts["--ctx"]) > trained:
         raise ValueError("requested context exceeds model context")

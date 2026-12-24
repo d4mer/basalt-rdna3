@@ -61,6 +61,19 @@ class GGUFProfileTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.config()
 
+    def test_nemochonk_peer_card(self):
+        self.profile["backend"] = "nemochonk"
+        base = ["--ctx", "4096", "--gpus", "1", "--gpu-ids", "0"]
+        self.profile["args"] = base + ["--peer-device", "1", "--peer-direct", "0"]
+        args = self.config()["args"]
+        self.assertEqual(args[args.index("--peer-device") + 1], "1")
+        for bad in (base + ["--peer-device", "0"], base + ["--peer-device", "1", "--peer-direct", "1"],
+                    base + ["--peer-direct", "0"], ["--ctx", "4096", "--gpus", "2", "--peer-device", "1"],
+                    ["--ctx", "4096", "--gpus", "1", "--gpu-ids", "0,1", "--peer-device", "2"]):
+            self.profile["args"] = bad
+            with self.assertRaises(ValueError, msg=bad):
+                self.config()
+
     def test_strict_requests_cannot_silently_bypass_constraints(self):
         svc = object.__new__(ServiceLoad)
         svc.experimental_gguf, svc.grammar, svc.grammar_engine = True, False, False
