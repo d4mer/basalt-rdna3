@@ -6,7 +6,7 @@ Basalt provides the server, web interface and model-facing software. This fork c
 
 [AMD build and tests](docs/rdna3.md) · [Upstream NVIDIA models](docs/upstream-models.md) · [Original Basalt README](README.upstream.md) · [Upstream website](https://basaltllm.com) · [License](LICENSE)
 
-> **Which branch?** Use [rdna3](https://github.com/d4mer/basalt-rdna3/tree/rdna3) for the AMD implementation. The original NVIDIA instructions and model list describe upstream Basalt, not a compatibility guarantee for this backend.
+> **Which branch?** Use [main](https://github.com/d4mer/basalt-rdna3/tree/main), the default. It carries the AMD implementation and tracks the source running in production; `rdna3` is an older branch kept for reference. The original NVIDIA instructions and model list describe upstream Basalt, not a compatibility guarantee for this backend.
 
 ## Performance on two RX 7900 XTX GPUs
 
